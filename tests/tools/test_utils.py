@@ -15,6 +15,7 @@ def test_dev_packages_are_not_runtime_packages():
     assert "structlog" in runtime_package_names
     assert "rich" not in runtime_package_names
     assert "cx-freeze" not in runtime_package_names
+    assert "pre-commit" not in runtime_package_names
 
     dev_only_names = utils.get_dev_only_site_packages_names()
     assert "rich" in dev_only_names
