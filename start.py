@@ -454,6 +454,7 @@ _STARTUP_SPAN = log_span(
     built=IS_BUILT_APPLICATION,
     headless=HEADLESS_MODE_ENABLED,
     interactive=False,
+    web_action=False,
 )
 
 
@@ -1092,6 +1093,8 @@ def process_uri() -> bool:
     if parsed_uri.scheme != "ayon-launcher":
         return False
 
+    _STARTUP_SPAN.set(web_action=True)
+
     # NOTE This is expecting only single option of ayon-launcher launch option
     #   which is ayon-launcher://action/?server_url=...&token=...
     parsed_query = parse_qs(parsed_uri.query)
@@ -1108,7 +1111,8 @@ def process_uri() -> bool:
         os.environ[SERVER_API_ENV_KEY] = token
 
     try:
-        _connect_to_ayon_server(username=username)
+        with log_span("launcher.connection"):
+            _connect_to_ayon_server(username=username)
     except SystemExit:
         try:
             abort_web_action_event(

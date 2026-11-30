@@ -5,6 +5,7 @@ No AYON server is needed, server calls are replaced with fakes.
 import importlib
 import os
 import sys
+import types
 
 import pytest
 
@@ -52,6 +53,12 @@ def start_module(monkeypatch):
 
 def _process_uri(start_module, monkeypatch, variant, args):
     connected_usernames = []
+    span_attributes = {}
+    monkeypatch.setattr(
+        start_module,
+        "_STARTUP_SPAN",
+        types.SimpleNamespace(set=span_attributes.update),
+    )
     monkeypatch.setattr(
         start_module,
         "take_web_action_event",
@@ -70,6 +77,7 @@ def _process_uri(start_module, monkeypatch, variant, args):
     )
     assert start_module.process_uri() is True
     assert connected_usernames == ["artist"]
+    assert span_attributes == {"web_action": True}
 
 
 def test_uri_continues_with_action_args(start_module, monkeypatch):
