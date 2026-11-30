@@ -37,9 +37,13 @@ def start_module(monkeypatch):
     monkeypatch.setattr(sys, "argv", [START_PATH, "--skip-headers", URI])
     sys.path.insert(0, REPO_ROOT)
     sys.modules.pop("start", None)
+    module = None
     try:
-        yield importlib.import_module("start")
+        module = importlib.import_module("start")
+        yield module
     finally:
+        if module is not None:
+            module.release_logging()
         sys.modules.pop("start", None)
         os.environ.clear()
         os.environ.update(env)
