@@ -739,6 +739,10 @@ Rectangle {
                                 Accessible.name: "Password"
                                 enabled: !root.locked
                                 echoMode: revealed ? TextInput.Normal : TextInput.Password
+                                // The bundled font has no glyph for the default
+                                //   mask character (U+25CF). Looking up a fallback
+                                //   font for it blocks the UI on the first key.
+                                passwordCharacter: "•"
                                 inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase
                                 rightPadding: 36
                                 onTextEdited: login.clearError()
