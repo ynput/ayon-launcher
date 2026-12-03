@@ -16,6 +16,12 @@ from ayon_api.utils import (
 )
 from qtpy import QtCore, QtGui, QtQuickWidgets, QtWidgets
 
+from ayon_common.connection.credentials import (
+    get_last_username_by_url,
+    get_servers_info_data,
+    remove_server,
+    remove_url_cache,
+)
 from ayon_common.resources import get_icon_path
 from ayon_common.ui_utils import get_qt_app
 
@@ -54,9 +60,6 @@ class LoginError(Exception):
 
 def get_known_servers():
     """Urls of servers used on this machine, most recently used first."""
-    # Imported here, the credentials module imports the login UI.
-    from ayon_common.connection.credentials import get_servers_info_data
-
     try:
         urls = get_servers_info_data().get("urls") or {}
     except Exception:
@@ -78,11 +81,6 @@ def get_known_servers():
 
 def forget_server(url):
     """Remove server url and its stored login token from this machine."""
-    from ayon_common.connection.credentials import (
-        remove_server,
-        remove_url_cache,
-    )
-
     remove_server(url)
     try:
         remove_url_cache(url)
@@ -586,9 +584,6 @@ class LoginController(QtCore.QObject):
             self._url, self._browser_supported = result
             self.server_url_changed.emit()
             if not self._force_username:
-                from ayon_common.connection.credentials import (
-                    get_last_username_by_url,
-                )
                 username = get_last_username_by_url(self._url)
                 if username:
                     self.set_username(username)
