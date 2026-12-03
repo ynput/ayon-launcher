@@ -585,6 +585,13 @@ class LoginController(QtCore.QObject):
         elif operation == "server":
             self._url, self._browser_supported = result
             self.server_url_changed.emit()
+            if not self._force_username:
+                from ayon_common.connection.credentials import (
+                    get_last_username_by_url,
+                )
+                username = get_last_username_by_url(self._url)
+                if username:
+                    self.set_username(username)
             self._clear_images(*STUDIO_IMAGES)
             for kind in STUDIO_IMAGES:
                 self._fetch_image(kind, fetch_studio_image, self._url, kind)
