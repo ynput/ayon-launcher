@@ -7,6 +7,8 @@ from pathlib import Path
 
 from cx_Freeze import setup, Executable
 
+from tools.utils import get_dev_only_site_packages_names
+
 ayon_root = Path(os.path.dirname(__file__))
 resources_dir = ayon_root / "common" / "ayon_common" / "resources"
 
@@ -82,6 +84,7 @@ python_builtins = [
     "decimal",
     "difflib",
     "dis",
+    "doctest",
     "email",
     "encodings",
     "ensurepip",
@@ -270,6 +273,18 @@ if IS_WINDOWS:
         "win32comext",
         "pythoncom"
     ])
+
+# Packages not needed at runtime, e.g. of the 'dev' extra, are installed
+#   in the build environment. They must not be frozen when a runtime
+#   package imports them optionally, e.g. 'structlog' imports 'rich'.
+for name in get_dev_only_site_packages_names():
+    module_name = name.split(".")[0]
+    if (
+        module_name.isidentifier()
+        and (name == module_name or name.endswith((".py", ".pyd", ".so")))
+        and module_name not in install_requires
+    ):
+        excludes.append(module_name)
 
 
 build_exe_options = dict(

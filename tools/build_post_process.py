@@ -38,6 +38,7 @@ from typing import Any, Optional, Callable
 
 import blessed
 import enlighten
+from packaging.utils import canonicalize_name
 
 try:
     from . import utils
@@ -619,7 +620,7 @@ def copy_files(
     )
     progress_bar.close()
 
-    # copy all files
+    # copy files of runtime packages
     _logger.info("Copying dependencies ...")
 
     total_files = count_folders(site_pkg)
@@ -629,10 +630,18 @@ def copy_files(
         units="%",
         color=(53, 178, 202))
 
+    dev_only_names = utils.get_dev_only_site_packages_names()
+
+    def _ignore_dev_only(base, names):
+        progress_bar.update()
+        if Path(base) != site_pkg:
+            return []
+        return [name for name in names if name in dev_only_names]
+
     shutil.copytree(
         site_pkg.as_posix(),
         deps_dir.as_posix(),
-        ignore=_progress
+        ignore=_ignore_dev_only
     )
     progress_bar.close()
 
@@ -660,15 +669,6 @@ def cleanup_files(deps_dir: Path, libs_dir: Path) -> None:
         libs_dir (Path): Path to libraries directory.
 
     """
-    # Delete modules from 'dependencies' that don't need source code
-    #   and can be kept as compiled files
-    # - At this moment only 'cx_Freeze' is deleted from dependencies
-    deps_to_remove = []
-    deps_to_remove.extend(
-        d for d in deps_dir.iterdir() if d.name.startswith("cx_Freeze")
-    )
-    _delete_path_items(deps_to_remove)
-
     deps_items = list(deps_dir.iterdir())
     item_count = len(list(libs_dir.iterdir()))
     find_progress_bar = enlighten.Counter(
@@ -795,7 +795,7 @@ def get_runtime_modules(root: Path):
 
 
 def get_uv_packages() -> dict[str, str]:
-    """Get Python packages from uv environment.
+    """Get runtime Python packages from uv environment.
 
     Returns:
         dict[str, str]: Package version by name.
@@ -823,11 +823,16 @@ def get_uv_packages() -> dict[str, str]:
     except json.JSONDecodeError as e:
         raise RuntimeError(f"Failed to parse uv output: {e}") from e
 
+    runtime_package_names = utils.get_runtime_package_names()
     packages = {}
     for package in packages_data:
         name = package.get("name")
         version = package.get("version")
-        if name and version:
+        if (
+            name
+            and version
+            and canonicalize_name(name) in runtime_package_names
+        ):
             packages[name] = version
 
     return packages
