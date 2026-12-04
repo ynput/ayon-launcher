@@ -97,103 +97,9 @@ from version import __version__
 _START_TIME = time.perf_counter()
 
 
-ORIGINAL_ARGS = list(sys.argv)
-
 PREVIOUS_AYON_VERSION = os.getenv("AYON_VERSION", "")
 
 os.environ["AYON_VERSION"] = __version__
-
-# Define which bundles are used
-if "--bundle" in sys.argv:
-    idx = sys.argv.index("--bundle")
-    sys.argv.pop(idx)
-    if idx >= len(sys.argv):
-        msg = "Expect value after \"--bundle\" argument."
-        raise RuntimeError(msg)
-    os.environ["AYON_STUDIO_BUNDLE_NAME"] = sys.argv.pop(idx)
-
-if "--project-bundle" in sys.argv:
-    idx = sys.argv.index("--project-bundle")
-    sys.argv.pop(idx)
-    if idx >= len(sys.argv):
-        msg = "Expect value after \"---project-bundle\" argument."
-        raise RuntimeError(msg)
-    os.environ["AYON_BUNDLE_NAME"] = sys.argv.pop(idx)
-
-if "--project" in sys.argv:
-    idx = sys.argv.index("--project") + 1
-    if idx >= len(sys.argv):
-        msg = "Expect value after \"--project\" argument."
-        raise RuntimeError(msg)
-    os.environ["AYON_PROJECT_NAME"] = sys.argv[idx]
-
-# Enabled logging debug mode when "--debug" is passed
-if "--verbose" in sys.argv:
-    expected_values = (
-        "Expected: notset, debug, info, warning, error, critical"
-        " or integer [0-50]."
-    )
-    idx = sys.argv.index("--verbose")
-    sys.argv.pop(idx)
-    if idx >= len(sys.argv):
-        msg = f"Expect value after \"--verbose\" argument. {expected_values}"
-        raise RuntimeError(msg)
-
-    value = sys.argv.pop(idx)
-    low_value = value.lower()
-    log_level = None
-    if low_value.isdigit():
-        log_level = int(low_value)
-    elif low_value == "notset":
-        log_level = 0
-    elif low_value == "debug":
-        log_level = 10
-    elif low_value == "info":
-        log_level = 20
-    elif low_value == "warning":
-        log_level = 30
-    elif low_value == "error":
-        log_level = 40
-    elif low_value == "critical":
-        log_level = 50
-
-    if log_level is None:
-        msg = (
-            "Unexpected value after \"--verbose\" "
-            f"argument \"{value}\". {expected_values}"
-        )
-        raise ValueError(msg)
-
-    os.environ["AYON_LOG_LEVEL"] = str(log_level)
-
-# Enable debug mode, sets DEBUG log level if log level is not defined
-if "--debug" in sys.argv:
-    sys.argv.remove("--debug")
-    os.environ["AYON_DEBUG"] = "1"
-    os.environ.setdefault("AYON_LOG_LEVEL", "10")
-
-SKIP_HEADERS = False
-if "--skip-headers" in sys.argv:
-    sys.argv.remove("--skip-headers")
-    SKIP_HEADERS = True
-
-SKIP_BOOTSTRAP = False
-if "--skip-bootstrap" in sys.argv:
-    sys.argv.remove("--skip-bootstrap")
-    SKIP_BOOTSTRAP = True
-
-if "--use-staging" in sys.argv:
-    sys.argv.remove("--use-staging")
-    os.environ["AYON_USE_STAGING"] = "1"
-
-if "--use-dev" in sys.argv:
-    sys.argv.remove("--use-dev")
-    os.environ["AYON_USE_DEV"] = "1"
-
-SHOW_LOGIN_UI = False
-if "--ayon-login" in sys.argv:
-    sys.argv.remove("--ayon-login")
-    SHOW_LOGIN_UI = True
 
 
 def _is_in_login_mode():
@@ -225,26 +131,137 @@ def _is_in_login_mode():
     return tuple(new_version_parts) < milestone
 
 
-# Login mode is helper to detect if user is using AYON server credentials
-#   from login UI (and keyring), or from environment variables.
-# - Variable is set in first AYON launcher process for possible subprocesses
-if SHOW_LOGIN_UI:
-    # Make sure login mode is set to '1' when '--ayon-login' is passed
-    os.environ["AYON_IN_LOGIN_MODE"] = "1"
+def _parse_launcher_args():
+    """Apply launcher arguments from 'sys.argv' to environment and globals.
 
-elif "AYON_IN_LOGIN_MODE" not in os.environ:
-    os.environ["AYON_IN_LOGIN_MODE"] = str(int(_is_in_login_mode()))
+    Launcher arguments are removed from 'sys.argv'. Called on start and
+    again when a web action continues in this process with its arguments,
+    see 'process_uri'.
+    """
+    global ORIGINAL_ARGS, SKIP_HEADERS, SKIP_BOOTSTRAP, SHOW_LOGIN_UI
+    global HEADLESS_MODE_ENABLED, AYON_IN_LOGIN_MODE
 
-if "--headless" in sys.argv:
-    os.environ["AYON_HEADLESS_MODE"] = "1"
-    sys.argv.remove("--headless")
+    ORIGINAL_ARGS = list(sys.argv)
 
-elif os.getenv("AYON_HEADLESS_MODE") != "1":
-    os.environ.pop("AYON_HEADLESS_MODE", None)
+    # Define which bundles are used
+    if "--bundle" in sys.argv:
+        idx = sys.argv.index("--bundle")
+        sys.argv.pop(idx)
+        if idx >= len(sys.argv):
+            msg = "Expect value after \"--bundle\" argument."
+            raise RuntimeError(msg)
+        os.environ["AYON_STUDIO_BUNDLE_NAME"] = sys.argv.pop(idx)
+
+    if "--project-bundle" in sys.argv:
+        idx = sys.argv.index("--project-bundle")
+        sys.argv.pop(idx)
+        if idx >= len(sys.argv):
+            msg = "Expect value after \"---project-bundle\" argument."
+            raise RuntimeError(msg)
+        os.environ["AYON_BUNDLE_NAME"] = sys.argv.pop(idx)
+
+    if "--project" in sys.argv:
+        idx = sys.argv.index("--project") + 1
+        if idx >= len(sys.argv):
+            msg = "Expect value after \"--project\" argument."
+            raise RuntimeError(msg)
+        os.environ["AYON_PROJECT_NAME"] = sys.argv[idx]
+
+    # Enabled logging debug mode when "--debug" is passed
+    if "--verbose" in sys.argv:
+        expected_values = (
+            "Expected: notset, debug, info, warning, error, critical"
+            " or integer [0-50]."
+        )
+        idx = sys.argv.index("--verbose")
+        sys.argv.pop(idx)
+        if idx >= len(sys.argv):
+            msg = (
+                f"Expect value after \"--verbose\" argument. {expected_values}"
+            )
+            raise RuntimeError(msg)
+
+        value = sys.argv.pop(idx)
+        low_value = value.lower()
+        log_level = None
+        if low_value.isdigit():
+            log_level = int(low_value)
+        elif low_value == "notset":
+            log_level = 0
+        elif low_value == "debug":
+            log_level = 10
+        elif low_value == "info":
+            log_level = 20
+        elif low_value == "warning":
+            log_level = 30
+        elif low_value == "error":
+            log_level = 40
+        elif low_value == "critical":
+            log_level = 50
+
+        if log_level is None:
+            msg = (
+                "Unexpected value after \"--verbose\" "
+                f"argument \"{value}\". {expected_values}"
+            )
+            raise ValueError(msg)
+
+        os.environ["AYON_LOG_LEVEL"] = str(log_level)
+
+    # Enable debug mode, sets DEBUG log level if log level is not defined
+    if "--debug" in sys.argv:
+        sys.argv.remove("--debug")
+        os.environ["AYON_DEBUG"] = "1"
+        os.environ.setdefault("AYON_LOG_LEVEL", "10")
+
+    SKIP_HEADERS = False
+    if "--skip-headers" in sys.argv:
+        sys.argv.remove("--skip-headers")
+        SKIP_HEADERS = True
+
+    SKIP_BOOTSTRAP = False
+    if "--skip-bootstrap" in sys.argv:
+        sys.argv.remove("--skip-bootstrap")
+        SKIP_BOOTSTRAP = True
+
+    if "--use-staging" in sys.argv:
+        sys.argv.remove("--use-staging")
+        os.environ["AYON_USE_STAGING"] = "1"
+
+    if "--use-dev" in sys.argv:
+        sys.argv.remove("--use-dev")
+        os.environ["AYON_USE_DEV"] = "1"
+
+    SHOW_LOGIN_UI = False
+    if "--ayon-login" in sys.argv:
+        sys.argv.remove("--ayon-login")
+        SHOW_LOGIN_UI = True
+
+    # Login mode is helper to detect if user is using AYON server credentials
+    #   from login UI (and keyring), or from environment variables.
+    # - Variable is set in first AYON launcher process for possible
+    #   subprocesses
+    if SHOW_LOGIN_UI:
+        # Make sure login mode is set to '1' when '--ayon-login' is passed
+        os.environ["AYON_IN_LOGIN_MODE"] = "1"
+
+    elif "AYON_IN_LOGIN_MODE" not in os.environ:
+        os.environ["AYON_IN_LOGIN_MODE"] = str(int(_is_in_login_mode()))
+
+    if "--headless" in sys.argv:
+        os.environ["AYON_HEADLESS_MODE"] = "1"
+        sys.argv.remove("--headless")
+
+    elif os.getenv("AYON_HEADLESS_MODE") != "1":
+        os.environ.pop("AYON_HEADLESS_MODE", None)
+
+    HEADLESS_MODE_ENABLED = os.getenv("AYON_HEADLESS_MODE") == "1"
+    AYON_IN_LOGIN_MODE = os.environ["AYON_IN_LOGIN_MODE"] == "1"
+
+
+_parse_launcher_args()
 
 IS_BUILT_APPLICATION = getattr(sys, "frozen", False)
-HEADLESS_MODE_ENABLED = os.getenv("AYON_HEADLESS_MODE") == "1"
-AYON_IN_LOGIN_MODE = os.environ["AYON_IN_LOGIN_MODE"] == "1"
 
 _pythonpath = os.getenv("PYTHONPATH", "")
 _python_paths = [
@@ -437,6 +454,7 @@ _STARTUP_SPAN = log_span(
     built=IS_BUILT_APPLICATION,
     headless=HEADLESS_MODE_ENABLED,
     interactive=False,
+    web_action=False,
 )
 
 
@@ -949,8 +967,14 @@ def fill_pythonpath():
             lookup_set.add(path)
 
 
-def boot():
-    """Bootstrap AYON launcher."""
+def boot(connected: bool = False):
+    """Bootstrap AYON launcher.
+
+    Args:
+        connected (bool): Global connection is already created with
+            validated credentials.
+
+    """
     with log_span("launcher.init_executable"):
         init_launcher_executable()
 
@@ -958,8 +982,9 @@ def boot():
     if SITE_ID_ENV_KEY not in os.environ:
         os.environ[SITE_ID_ENV_KEY] = get_local_site_id()
 
-    with log_span("launcher.connection"):
-        _connect_to_ayon_server()
+    if not connected:
+        with log_span("launcher.connection"):
+            _connect_to_ayon_server()
     with log_span("launcher.distribution"):
         _start_distribution()
     fill_pythonpath()
@@ -1048,7 +1073,17 @@ def _get_cli_command(args: list[str], max_words: int = 3) -> str:
     return " ".join(words)
 
 
-def process_uri():
+def process_uri() -> bool:
+    """Take web action of 'ayon-launcher://' URI passed as last argument.
+
+    Arguments and environment of the process are changed to those of the
+    action, the startup continues with them as if the launcher was started
+    with them.
+
+    Returns:
+        bool: Web action was taken, global connection is created.
+
+    """
     if len(sys.argv) <= 1:
         return False
 
@@ -1057,6 +1092,8 @@ def process_uri():
     parsed_uri = urlparse(uri)
     if parsed_uri.scheme != "ayon-launcher":
         return False
+
+    _STARTUP_SPAN.set(web_action=True)
 
     # NOTE This is expecting only single option of ayon-launcher launch option
     #   which is ayon-launcher://action/?server_url=...&token=...
@@ -1074,7 +1111,8 @@ def process_uri():
         os.environ[SERVER_API_ENV_KEY] = token
 
     try:
-        _connect_to_ayon_server(username=username)
+        with log_span("launcher.connection"):
+            _connect_to_ayon_server(username=username)
     except SystemExit:
         try:
             abort_web_action_event(
@@ -1089,61 +1127,25 @@ def process_uri():
     event_id = data["eventId"]
     variant = data["variant"]
 
-    # Cleanup environemnt variables
-    env = os.environ.copy()
     # Remove all possible clash env keys
-    for key in [
-        "AYON_API_KEY",
-        "AYON_USE_STAGING",
-        "AYON_USE_DEV",
-    ]:
-        env.pop(key, None)
+    for key in ("AYON_USE_STAGING", "AYON_USE_DEV"):
+        os.environ.pop(key, None)
 
     # Set new environment variables based on information from server
     if variant == "staging":
-        env["AYON_USE_STAGING"] = "1"
+        os.environ["AYON_USE_STAGING"] = "1"
 
     elif variant != "production":
-        env["AYON_USE_DEV"] = "1"
-        env["AYON_BUNDLE_NAME"] = variant
+        os.environ["AYON_USE_DEV"] = "1"
+        os.environ["AYON_BUNDLE_NAME"] = variant
 
-    # We're always in logic mode when running URI
-    env["AYON_IN_LOGIN_MODE"] = "1"
-    # Pass event id to child AYON launcher process
-    env["AYON_WA_INTERNAL_EVENT_ID"] = event_id
+    # We're always in login mode when running URI
+    os.environ["AYON_IN_LOGIN_MODE"] = "1"
+    # Event is finished by 'webaction_event_handler'
+    os.environ["AYON_WA_INTERNAL_EVENT_ID"] = event_id
 
-    # Add executable to args
-    uri_args = data["args"]
-    args = [sys.executable]
-    if not IS_BUILT_APPLICATION:
-        args.append(os.path.abspath(__file__))
-    args += uri_args
-
-    kwargs = {"env": env}
-    low_platform = platform.system().lower()
-    if low_platform == "darwin":
-        new_args = ["open", "-na", args.pop(0), "--args"]
-        new_args.extend(args)
-        args = new_args
-
-    elif low_platform == "windows":
-        flags = (
-            subprocess.CREATE_NEW_PROCESS_GROUP
-            | subprocess.DETACHED_PROCESS
-        )
-        kwargs["creationflags"] = flags
-
-        if not sys.stdout:
-            kwargs["stdout"] = subprocess.DEVNULL
-            kwargs["stderr"] = subprocess.DEVNULL
-
-    process = subprocess.Popen(args, **kwargs)
-    # Make sure process is running
-    # NOTE there might be a better way to do it?
-    for _ in range(5):
-        if process.pid is not None:
-            break
-        time.sleep(0.1)
+    sys.argv[1:] = data["args"]
+    _parse_launcher_args()
     return True
 
 
@@ -1375,9 +1377,7 @@ def _main():
             sys.exit(1)
         _connect_to_ayon_server(True)
 
-    if process_uri():
-        _STARTUP_SPAN.set(mode="uri")
-        sys.exit(0)
+    connected = process_uri()
 
     with webaction_event_handler():
         if SKIP_BOOTSTRAP:
@@ -1385,7 +1385,7 @@ def _main():
             return script_cli()
 
         with log_span("launcher.bootstrap"):
-            boot()
+            boot(connected)
 
         start_arg = StartArgScript.from_args(sys.argv)
         if start_arg.is_valid:
