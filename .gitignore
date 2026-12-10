@@ -107,3 +107,4 @@ site/
 
 /AYON.egg-info
 /shim/AYON_shim.egg-info
+.docs-setup/
