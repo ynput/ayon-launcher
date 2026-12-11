@@ -68,6 +68,13 @@ Run `./tools/make.sh upload --server <your server> --api-key <your api key>`
 
 Upload command has more options, use `--help` to investigate them. For example, it is possible to use username & password instead of api key.
 
+### Platform variants
+Installers can exist in multiple variants per platform, for Linux distributions (e.g. `rocky9`, `ubuntu22`) and CPU architectures (`x86_64`, `arm64`). The build stores its platform, Linux distribution and CPU architecture to the metadata file and to `build_info.json` next to the executable, the upload sends them to the server. Each variant has a platform tag `{platform}[-{distro}][-{arch}]`, e.g. `windows`, `darwin-arm64`, `linux-rocky9-x86_64`.
+
+AYON launcher uses the installer of version required by bundle that matches its platform tag. Installer without distribution or architecture is used as generic fallback. Dependency packages of bundles are set by platform tag. AYON launcher uses the first available of `{platform}-{distro}-{arch}`, `{platform}-{distro}`, `{platform}-{arch}` and `{platform}`. Other distributions or architectures are never used.
+
+Platform tag of AYON launcher can be overridden with **AYON_LAUNCHER_PLATFORM_TAG** environment variable, e.g. `AYON_LAUNCHER_PLATFORM_TAG=linux-rocky9-x86_64`. That is meant only for testing, e.g. when running from sources.
+
 
 Running AYON Desktop application
 ----------------
