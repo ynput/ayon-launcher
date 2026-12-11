@@ -22,6 +22,7 @@ import copy
 import datetime
 import hashlib
 import importlib
+import importlib.util
 import json
 import os
 import platform
@@ -47,12 +48,32 @@ except ImportError:
         sys.path.insert(0, str(repo_root))
     utils = importlib.import_module("tools.utils")
 
-if platform.system().lower() == "linux":
-    import distro # type: ignore
-else:
-    distro = None
-
 CURRENT_DIR: Path = Path(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _import_platform_tag_module():
+    """Import 'ayon_common.platform_tag' without importing 'ayon_common'.
+
+    The module has no 3rd party dependencies, so it is imported directly from
+        file to avoid importing 'ayon_common' package with its dependencies.
+
+    """
+    module_name = "_ayon_build_platform_tag"
+    module = sys.modules.get(module_name)
+    if module is not None:
+        return module
+    filepath = (
+        CURRENT_DIR.parent / "common" / "ayon_common" / "platform_tag.py"
+    )
+    spec = importlib.util.spec_from_file_location(module_name, filepath)
+    module = importlib.util.module_from_spec(spec)
+    # Module must be in 'sys.modules' for dataclasses to work
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+platform_tag = _import_platform_tag_module()
 
 _logger = utils.get_logger(__name__)
 term = blessed.Terminal()
@@ -527,6 +548,56 @@ def add_version_file(build_content_root: Path, ayon_version: str):
     version_file_path.write_text(ayon_version, encoding="utf-8")
 
 
+def get_build_identity():
+    """Platform identity of the build.
+
+    Identity is based on the python used for the build. 'platform.machine()'
+        returns architecture of the running python process, which matches
+        architecture of the build (also under Rosetta on macOS).
+
+    Returns:
+        PlatformIdentity: Identity of the build.
+
+    """
+    identity = platform_tag.detect_runtime_identity()
+    if identity.arch not in platform_tag.KNOWN_ARCHS:
+        _logger.warning(
+            f"Unknown build architecture '{identity.arch}'."
+            " Server won't accept the installer."
+        )
+    if identity.platform_name == "linux" and not identity.distro:
+        _logger.warning("Failed to detect Linux distribution of the build.")
+    return identity
+
+
+def add_build_info_file(
+    build_content_root: Path,
+    ayon_version: str,
+    identity,
+) -> None:
+    """Add build info file next to executable.
+
+    The file contains platform identity of the build (platform, distro
+        and arch) so the running launcher knows for which platform variant
+        it was built.
+
+    Args:
+        build_content_root (Path): Path to build content directory.
+        ayon_version (str): AYON version.
+        identity (PlatformIdentity): Platform identity of the build.
+
+    """
+    # Store it next to 'version' file
+    if platform.system().lower() == "darwin":
+        build_content_root = build_content_root.parent / "Resources"
+
+    data = {"version": ayon_version}
+    data.update(identity.to_data())
+    build_info_path = build_content_root / platform_tag.BUILD_INFO_FILENAME
+    with open(build_info_path, "w") as stream:
+        json.dump(data, stream, indent=4)
+
+
 def _get_darwin_output_path(build_root, ayon_version):
     return build_root / f"AYON {ayon_version}.app"
 
@@ -836,7 +907,8 @@ def get_uv_packages() -> dict[str, str]:
 def store_base_metadata(
         build_root: Path,
         build_content_root: Path,
-        ayon_version: str) -> None:
+        ayon_version: str,
+        identity) -> None:
     """Store metadata about build.
 
     The information is needed for server installer information. The build
@@ -847,16 +919,13 @@ def store_base_metadata(
         build_root (Path): Path to the build directory.
         build_content_root (Path): Path build content directory.
         ayon_version (str): AYON version.
+        identity (PlatformIdentity): Platform identity of the build.
     """
-    platform_name = platform.system().lower()
-
-    distro_short = None
-    if platform_name == "linux":
-        distro_short = f"{distro.id()}{distro.major_version()}"
     metadata = {
         "version": ayon_version,
-        "platform": platform_name,
-        "distro_short": distro_short,
+        "platform": identity.platform_name,
+        "distro": identity.distro,
+        "arch": identity.arch,
         "python_version": platform.python_version(),
         "python_modules": get_uv_packages(),
         "runtime_python_modules": get_runtime_modules(build_content_root),
@@ -877,6 +946,8 @@ def post_build_process(ayon_root: Path, build_root: Path) -> None:
     _logger.info("Starting post build process")
     ayon_version = get_ayon_version(ayon_root)
     build_content_root = get_build_content_root(build_root, ayon_version)
+    identity = get_build_identity()
+    _logger.info(f"Build platform tag: {identity.platform_tag}")
     if platform.system().lower() == "windows":
         sign_windows_files([
             build_content_root / "ayon.exe",
@@ -884,12 +955,15 @@ def post_build_process(ayon_root: Path, build_root: Path) -> None:
         ])
     copy_shim_to_build(ayon_root, build_content_root)
     add_version_file(build_content_root, ayon_version)
+    add_build_info_file(build_content_root, ayon_version, identity)
 
     dependency_cleanup(ayon_root, build_content_root)
 
     if platform.system().lower() == "linux":
         _restore_cx_freeze_libs(build_content_root)
-    store_base_metadata(build_root, build_content_root, ayon_version)
+    store_base_metadata(
+        build_root, build_content_root, ayon_version, identity
+    )
 
 
 def _restore_cx_freeze_libs(build_content_root: Path) -> None:
@@ -981,21 +1055,30 @@ def _create_windows_installer(
     installer_root: Path,
     build_content_root: Path,
     ayon_version: str,
-    _distro_short: str,
+    _distro: Optional[str],
+    arch: Optional[str],
     pyside2_used: bool,
 ) -> Path:
     """Create a Windows installer.
+
+    Filename for x86_64 is kept without arch for backwards compatibility.
+        Other architectures (arm64) have arch in the filename.
 
     Returns:
         Path: Path to the installer file.
     """
 
     pyside2_suffix = "-pyside2" if pyside2_used else ""
+    arch_suffix = ""
+    if arch and arch != "x86_64":
+        arch_suffix = f"-{arch}"
     iscc_executable = _find_iscc()
 
     inno_setup_path = ayon_root / "inno_setup.iss"
     env = os.environ.copy()
-    installer_basename = f"AYON-{ayon_version}-win{pyside2_suffix}-setup"
+    installer_basename = (
+        f"AYON-{ayon_version}-win{arch_suffix}{pyside2_suffix}-setup"
+    )
 
     env["BUILD_SRC_DIR"] = str(build_content_root.relative_to(ayon_root))
     env["BUILD_DST_DIR"] = str(installer_root.relative_to(ayon_root))
@@ -1020,17 +1103,24 @@ def _create_linux_installer(
     installer_root: Path,
     build_content_root: Path,
     ayon_version: str,
-    distro_short: str,
+    distro: Optional[str],
+    arch: Optional[str],
     pyside2_used: bool,
 ) -> Path:
     """Create a Linux installer (.tar.gz) containing the desktop application.
+
+    Filename is 'AYON-{version}-linux-{distro}-{arch}[-pyside2].tar.gz'
+        and the top folder in the archive is the basename of the file.
 
     Returns:
         Path: Path to the installer file.
 
     """
-    pyside2_suffix = "-pyside2" if pyside2_used else ""
-    basename = f"AYON-{ayon_version}-linux-{distro_short}{pyside2_suffix}"
+    parts = [f"AYON-{ayon_version}", "linux"]
+    parts.extend(part for part in (distro, arch) if part)
+    if pyside2_used:
+        parts.append("pyside2")
+    basename = "-".join(parts)
     filename = f"{basename}.tar.gz"
     output_path = installer_root / filename
 
@@ -1065,10 +1155,13 @@ def _create_darwin_installer(
     installer_root: Path,
     _build_content_root: Path,
     ayon_version: str,
-    _distro_short: str,
+    _distro: Optional[str],
+    arch: Optional[str],
     pyside2_used: bool,
 ) -> Path:
     """Create a macOS installer (.dmg).
+
+    Filename is 'AYON-{version}-macos-{arch}[-pyside2].dmg'.
 
     Returns:
         Path: Path to the installer file.
@@ -1079,7 +1172,8 @@ def _create_darwin_installer(
     """
     pyside2_suffix = "-pyside2" if pyside2_used else ""
     app_filepath = _get_darwin_output_path(build_root, ayon_version)
-    filename = f"AYON-{ayon_version}-macos{pyside2_suffix}.dmg"
+    arch_suffix = f"-{arch}" if arch else ""
+    filename = f"AYON-{ayon_version}-macos{arch_suffix}{pyside2_suffix}.dmg"
     output_path = installer_root / filename
 
     if shutil.which("create-dmg") is None:
@@ -1174,7 +1268,9 @@ def create_installer(ayon_root: Path, build_root: Path) -> None:
     """
     metadata = get_build_metadata(build_root)
     ayon_version = metadata["version"]
-    distro_short = metadata["distro_short"]
+    # Backwards compatibility for metadata created by older build script
+    distro = metadata.get("distro", metadata.get("distro_short"))
+    arch = metadata.get("arch")
     pyside2_used = "PySide2" in metadata["runtime_python_modules"]
     build_content_root = get_build_content_root(build_root, ayon_version)
     installer_root = build_root / "installer"
@@ -1188,7 +1284,8 @@ def create_installer(ayon_root: Path, build_root: Path) -> None:
         installer_root,
         build_content_root,
         ayon_version,
-        distro_short,
+        distro,
+        arch,
         pyside2_used,
     )
     store_installer_metadata(
