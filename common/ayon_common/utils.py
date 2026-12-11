@@ -20,6 +20,11 @@ import platformdirs
 import semver
 from ayon_api.constants import SITE_ID_ENV_KEY
 
+from .platform_tag import (
+    get_launcher_identity,
+    get_executable_identity,
+)
+
 DATE_FMT = "%Y-%m-%d %H:%M:%S"
 CLEANUP_INTERVAL = 2  # days
 IS_BUILT_APPLICATION = getattr(sys, "frozen", False)
@@ -456,11 +461,48 @@ def get_executables_info_by_version(
             if executable_version == version:
                 _available_versions.append(item)
         available_versions = _available_versions
-    return [
+    return _filter_executables_by_identity([
         item
         for item in available_versions
         if item.get("version") == version
-    ]
+    ])
+
+
+def _filter_executables_by_identity(
+    executables_info: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Filter and sort executables by platform identity.
+
+    Executables built for the same platform variant (distro, arch) as
+        the running launcher are first. Executables with unknown identity
+        (built by older launcher versions) are kept, but are last.
+        Executables known to be built for other platform variant are skipped.
+
+    Args:
+        executables_info (List[Dict[str, Any]]): Executables info.
+
+    Returns:
+        List[Dict[str, Any]]: Filtered and sorted executables info.
+
+    """
+    identity = get_launcher_identity()
+    unknown_priority = len(identity.fallback_tags)
+    items_with_priority = []
+    for item in executables_info:
+        executable_identity = get_executable_identity(item.get("executable"))
+        if executable_identity is None:
+            items_with_priority.append((unknown_priority, item))
+            continue
+        priority = identity.get_variant_priority(
+            executable_identity.platform_name,
+            executable_identity.distro,
+            executable_identity.arch,
+        )
+        if priority is not None:
+            items_with_priority.append((priority, item))
+
+    items_with_priority.sort(key=lambda pair: pair[0])
+    return [item for _, item in items_with_priority]
 
 
 def get_executable_paths_by_version(version: str) -> List[str]:

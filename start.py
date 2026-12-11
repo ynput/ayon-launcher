@@ -409,6 +409,7 @@ from ayon_common.distribution import (
     show_missing_permissions,
 )
 from ayon_common.logging import configure_logging, log_span, release_logging
+from ayon_common.platform_tag import get_launcher_identity
 from ayon_common.startup import show_startup_error
 from ayon_common.utils import (
     ShimDeploymentError,
@@ -434,6 +435,7 @@ _STARTUP_SPAN = log_span(
     start=_START_TIME,
     version=__version__,
     platform=platform.system().lower(),
+    platform_tag=get_launcher_identity().platform_tag,
     built=IS_BUILT_APPLICATION,
     headless=HEADLESS_MODE_ENABLED,
     interactive=False,
