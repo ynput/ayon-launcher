@@ -43,3 +43,5 @@ Create installer that can be distributed to server and workstations.
 ```
 
 Output files are in `./build/installer/` directory. You should find `.exe` and `.json` file. JSON file contains metadata required for server.
+
+Installer filename of `x86_64` build is `AYON-{version}-win-setup.exe`. Build for other CPU architecture has the architecture in the filename, e.g. `AYON-{version}-win-arm64-setup.exe`.

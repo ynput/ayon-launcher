@@ -52,7 +52,6 @@ class InstallerInfo:
     version: str
     platform: str
     filename: str
-    distro_short: Union[str, None]
     installer_path: str
     python_version: str
     checksum: str
@@ -60,6 +59,38 @@ class InstallerInfo:
     size: int
     python_modules: dict[str, str]
     runtime_python_modules: dict[str, str]
+    distro: Union[str, None] = None
+    arch: Union[str, None] = None
+
+    @property
+    def platform_tag(self) -> str:
+        parts = [self.platform]
+        parts.extend(part for part in (self.distro, self.arch) if part)
+        return "-".join(parts)
+
+    @classmethod
+    def from_metadata(
+        cls, metadata: dict[str, Any], installer_path: str
+    ) -> "InstallerInfo":
+        # Backwards compatibility for metadata created by older build script
+        distro = metadata.get("distro", metadata.get("distro_short"))
+        platform_name = metadata["platform"]
+        if platform_name != "linux":
+            distro = None
+        return cls(
+            version=metadata["version"],
+            platform=platform_name,
+            filename=metadata["filename"],
+            installer_path=installer_path,
+            python_version=metadata["python_version"],
+            checksum=metadata["checksum"],
+            checksum_algorithm=metadata["checksum_algorithm"],
+            size=metadata["size"],
+            python_modules=metadata["python_modules"],
+            runtime_python_modules=metadata["runtime_python_modules"],
+            distro=distro or None,
+            arch=metadata.get("arch") or None,
+        )
 
 
 def find_installer_info(installer_dir: Optional[str]) -> InstallerInfo:
@@ -105,7 +136,7 @@ def find_installer_info(installer_dir: Optional[str]) -> InstallerInfo:
             "Installer is not available. Run 'make-installer' first."
         )
 
-    return InstallerInfo(installer_path=str(installer_path), **metadata)
+    return InstallerInfo.from_metadata(metadata, str(installer_path))
 
 
 def create_connection(
@@ -150,34 +181,70 @@ def create_connection(
     )
 
 
+def _server_installer_to_info(
+    server_installer: dict[str, Any], installer_info: InstallerInfo
+) -> InstallerInfo:
+    if "arch" in server_installer:
+        distro = server_installer.get("distro")
+        arch = server_installer.get("arch")
+    else:
+        # Server does not support platform variants, it ignores 'distro'
+        #   and 'arch' so they can't be compared
+        distro = installer_info.distro
+        arch = installer_info.arch
+
+    return InstallerInfo(
+        version=server_installer.get("version"),
+        platform=server_installer.get("platform"),
+        filename=server_installer.get("filename"),
+        installer_path=installer_info.installer_path,
+        python_version=server_installer.get("pythonVersion"),
+        checksum=server_installer.get("checksum"),
+        checksum_algorithm=server_installer.get("checksumAlgorithm"),
+        size=server_installer.get("size"),
+        python_modules=server_installer.get("pythonModules"),
+        runtime_python_modules=(
+            server_installer.get("runtimePythonModules")),
+        distro=distro,
+        arch=arch,
+    )
+
+
 def _find_matching_installer(
     api: ayon_api.ServerAPI, installer_info: InstallerInfo
 ) -> Union[InstallerInfo, None]:
+    """Find installer on server matching the local installer.
+
+    Installer matches when it has same version, platform, distro and arch,
+        or when it has same filename (filename is unique on server).
+
+    Args:
+        api (ayon_api.ServerAPI): Server connection.
+        installer_info (InstallerInfo): Local installer info.
+
+    Returns:
+        Union[InstallerInfo, None]: Matching installer on server.
+
+    """
     server_installers: list[dict[str, Any]] = (
         api.get_installers()["installers"])
 
+    filename_match = None
     for server_installer in server_installers:
-        platform_name: Union[str, None] = server_installer.get("platform")
-        version: Union[str, None] = server_installer.get("version")
+        server_info = _server_installer_to_info(
+            server_installer, installer_info
+        )
         if (
-            platform_name == installer_info.platform
-            and version == installer_info.version
+            server_info.version == installer_info.version
+            and server_info.platform == installer_info.platform
+            and server_info.distro == installer_info.distro
+            and server_info.arch == installer_info.arch
         ):
-            return InstallerInfo(
-                version=server_installer.get("version"),
-                platform=server_installer.get("platform"),
-                filename=server_installer.get("filename"),
-                distro_short=server_installer.get("distro_short"),
-                installer_path=installer_info.installer_path,
-                python_version=server_installer.get("pythonVersion"),
-                checksum=server_installer.get("checksum"),
-                checksum_algorithm=server_installer.get("checksumAlgorithm"),
-                size=server_installer.get("size"),
-                python_modules=server_installer.get("pythonModules"),
-                runtime_python_modules=(
-                    server_installer.get("runtimePythonModules")),
-            )
-    return None
+            return server_info
+
+        if server_info.filename == installer_info.filename:
+            filename_match = server_info
+    return filename_match
 
 
 def create_installer(
@@ -201,19 +268,29 @@ def create_installer(
 
     print(
         f"Creating installer {installer_info.version}"
+        f" ({installer_info.platform_tag})"
         f" on server {installer_info.filename}"
     )
-    api.create_installer(
-        installer_info.filename,
-        installer_info.version,
-        installer_info.python_version,
-        installer_info.platform,
-        installer_info.python_modules.copy(),
-        installer_info.runtime_python_modules.copy(),
-        installer_info.checksum,
-        installer_info.checksum_algorithm,
-        installer_info.size,
-    )
+    # Create body here, 'ayon_api' might not support 'distro' and 'arch'
+    body = {
+        "filename": installer_info.filename,
+        "version": installer_info.version,
+        "pythonVersion": installer_info.python_version,
+        "platform": installer_info.platform,
+        "pythonModules": installer_info.python_modules.copy(),
+        "runtimePythonModules": (
+            installer_info.runtime_python_modules.copy()
+        ),
+        "checksum": installer_info.checksum,
+        "checksumAlgorithm": installer_info.checksum_algorithm,
+        "size": installer_info.size,
+    }
+    if installer_info.distro:
+        body["distro"] = installer_info.distro
+    if installer_info.arch:
+        body["arch"] = installer_info.arch
+    response = api.post("desktop/installers", **body)
+    response.raise_for_status()
     return True
 
 

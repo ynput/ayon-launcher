@@ -245,9 +245,18 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   build-macos:
-    name: Build (macOS)
+    name: Build (macOS ${{ matrix.arch }})
     if: ${{ !inputs.platforms || inputs.platforms == 'all' || contains(inputs.platforms, 'macos') }}
-    runs-on: macos-latest
+    # Build architecture is the architecture of the runner
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
 
     steps:
       - name: Checkout repository
@@ -303,11 +312,19 @@ jobs:
           AYON_APPLE_NOTARIZE_KEYCHAIN_PROFILE: "ayon-notarize-ci"
         run: ./tools/make.sh build-make-installer
 
+      - name: Verify build architecture
+        run: |
+          ls build/installer/*-macos-${{ matrix.arch }}*.dmg || {
+            echo "Installer for '${{ matrix.arch }}' was not created"
+            ls build/installer
+            exit 1
+          }
+
       - name: Upload as Artifact
         if: ${{ github.event_name != 'release' && !inputs.upload }}
         uses: actions/upload-artifact@v4
         with:
-          name: installer-macos
+          name: installer-macos-${{ matrix.arch }}
           path: build/installer/*
 
       - name: Upload to Release

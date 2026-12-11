@@ -32,6 +32,13 @@ from ayon_common.utils import (
     get_downloads_dir,
     calculate_file_checksum,
 )
+from ayon_common.platform_tag import (
+    PlatformIdentity,
+    get_launcher_identity,
+    is_executable_compatible,
+    find_platform_tag_value,
+    build_platform_tag,
+)
 
 from .exceptions import BundleNotFoundError, InstallerDistributionError
 from .data_structures import (
@@ -1849,6 +1856,9 @@ class AYONDistribution:
             If not passed, 'is_dev_mode_enabled' is used as default value.
         skip_installer_dist (bool): Skip installer distribution. This
             is for testing purposes and for running from code.
+        platform_identity (Optional[PlatformIdentity]): Platform identity
+            used to pick installer and dependency package variant. Identity
+            of running launcher is used if not passed.
 
     """
     def __init__(
@@ -1867,8 +1877,10 @@ class AYONDistribution:
         use_dev: Optional[bool] = None,
         active_user: Optional[bool] = None,
         skip_installer_dist: bool = False,
+        platform_identity: Optional[PlatformIdentity] = None,
     ):
         self._log = None
+        self._platform_identity = platform_identity
 
         self._dist_started = False
 
@@ -2174,6 +2186,18 @@ class AYONDistribution:
         return self._installers_info
 
     @property
+    def platform_identity(self) -> PlatformIdentity:
+        """Platform identity used to pick installer and package variants.
+
+        Returns:
+            PlatformIdentity: Platform identity.
+
+        """
+        if self._platform_identity is None:
+            self._platform_identity = get_launcher_identity()
+        return self._platform_identity
+
+    @property
     def installer_items(self) -> list[Installer]:
         """Installers as objects.
 
@@ -2337,6 +2361,12 @@ class AYONDistribution:
             if os.path.exists(excutable):
                 path = excutable
 
+        # Do not use executable built for other platform variant
+        if path and not is_executable_compatible(
+            path, self.platform_identity
+        ):
+            path = None
+
         self._installer_executable = path
         return path
 
@@ -2354,20 +2384,51 @@ class AYONDistribution:
         final_item = None
         expected_version = self.expected_installer_version
         if expected_version:
-            final_item = next(
-                (
-                    item
-                    for item in self.installer_items
-                    if (
-                        item.version == expected_version
-                        and item.platform_name == platform.system().lower()
-                    )
-                ),
-                None
-            )
+            # Installer distro and arch must match the launcher, or be
+            #   'None' (generic). The most specific installer is used.
+            identity = self.platform_identity
+            best_priority = None
+            for item in self.installer_items:
+                if item.version != expected_version:
+                    continue
+                priority = identity.get_variant_priority(
+                    item.platform_name, item.distro, item.arch
+                )
+                if priority is None:
+                    continue
+                if best_priority is None or priority < best_priority:
+                    best_priority = priority
+                    final_item = item
 
         self._installer_item = final_item
         return final_item
+
+    def _get_missing_installer_message(self) -> str:
+        expected_version = self.expected_installer_version
+        if not expected_version:
+            return (
+                f"Bundle '{self.project_bundle_name_to_use}'"
+                " does not have set installer version to use."
+            )
+
+        identity = self.platform_identity
+        available_tags = sorted({
+            build_platform_tag(item.platform_name, item.distro, item.arch)
+            for item in self.installer_items
+            if (
+                item.version == expected_version
+                and item.platform_name == identity.platform_name
+            )
+        })
+        message = (
+            f"AYON launcher {expected_version} required by bundle"
+            f" '{self.project_bundle_name_to_use}' is not available"
+            f" for platform '{identity.platform_tag}'."
+        )
+        if available_tags:
+            joined_tags = ", ".join(available_tags)
+            message += f" Available variants: {joined_tags}."
+        return message
 
     def distribute_installer(self):
         """Distribute installer."""
@@ -2375,10 +2436,7 @@ class AYONDistribution:
         installer_item = self.installer_item
         if installer_item is None:
             self._installer_executable = None
-            self._installer_dist_error = (
-                f"Bundle '{self.project_bundle_name_to_use}'"
-                " does not have set installer version to use."
-            )
+            self._installer_dist_error = self._get_missing_installer_message()
             return
 
         downloader_data = {
@@ -2534,15 +2592,37 @@ class AYONDistribution:
         """
         if self._dependency_package_item is NOT_SET:
             dependency_package_item = None
-            bundle = self.project_bundle_to_use
-            if bundle is not None:
-                package_name = bundle.dependency_packages.get(
-                    platform.system().lower()
-                )
+            package_name = self._get_bundle_dependency_package()
+            if package_name:
                 dependency_package_item = self.dependency_packages_items.get(
                     package_name)
             self._dependency_package_item = dependency_package_item
         return self._dependency_package_item
+
+    def _get_bundle_dependency_package(self) -> Optional[str]:
+        """Dependency package filename of bundle for current platform.
+
+        Bundle has dependency packages by platform tag. The tags are checked
+            from the most specific to generic platform name, e.g.
+            'linux-rocky9-x86_64', 'linux-rocky9', 'linux-x86_64', 'linux'.
+
+        Returns:
+            Optional[str]: Package filename.
+
+        """
+        bundle = self.project_bundle_to_use
+        if bundle is None:
+            return None
+
+        tag, filename = find_platform_tag_value(
+            bundle.dependency_packages, self.platform_identity
+        )
+        if filename:
+            self.log.debug(
+                f"Using dependency package '{filename}'"
+                f" of platform tag '{tag}'."
+            )
+        return filename
 
     def get_addon_dist_items(self) -> list[dict[str, Any]]:
         """Addon distribution items.
@@ -3114,12 +3194,7 @@ class AYONDistribution:
                 'None' if the package is not distributed.
 
         """
-        bundle = self.project_bundle_to_use
-        if bundle is None:
-            return None
-
-        platform_name = platform.system().lower()
-        filename = bundle.dependency_packages.get(platform_name)
+        filename = self._get_bundle_dependency_package()
         if not filename:
             return None
 
@@ -3137,7 +3212,7 @@ class AYONDistribution:
 
         return DependencyItem(
             filename=filename,
-            platform_name=platform_name,
+            platform_name=self.platform_identity.platform_name,
             checksum=progress_info.get("checksum"),
             checksum_algorithm=progress_info.get("checksum_algorithm"),
             sources=[],
