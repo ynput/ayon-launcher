@@ -193,3 +193,80 @@ def test_shared_dirs_are_writable_by_other_users(tmp_path):
         tmp_path / "addons" / ADDON_DIRNAME,
     ):
         assert os.stat(path).st_mode & 0o777 == 0o777, path
+
+
+def _zip_info(path, mode, create_system=3) -> zipfile.ZipInfo:
+    info = zipfile.ZipInfo(path)
+    info.create_system = create_system
+    info.external_attr = mode << 16
+    return info
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_zip_extraction_keeps_executable_bits(tmp_path):
+    from ayon_common.utils import extract_archive_file
+
+    source_zip = str(tmp_path / "source.zip")
+    with zipfile.ZipFile(source_zip, "w") as zip_file:
+        zip_file.writestr(_zip_info("tool.sh", 0o100755), "#!/bin/sh\n")
+        zip_file.writestr(_zip_info("data.txt", 0o100644), "data")
+        zip_file.writestr("no_mode.txt", "data")
+        # Python on Windows stores Windows mode values
+        zip_file.writestr(
+            _zip_info("from_windows.txt", 0o100666, create_system=0), "data"
+        )
+        # Directory mode must not block extraction of its content
+        zip_file.writestr(_zip_info("locked/", 0o40555), "")
+        zip_file.writestr(_zip_info("locked/run", 0o100700), "")
+
+    old_umask = os.umask(0o022)
+    try:
+        extract_archive_file(source_zip, str(tmp_path / "out"))
+    finally:
+        os.umask(old_umask)
+
+    def mode(name):
+        return os.stat(tmp_path / "out" / name).st_mode & 0o777
+
+    assert mode("tool.sh") == 0o755
+    assert mode("data.txt") == 0o644
+    assert mode("no_mode.txt") == 0o644
+    assert mode("from_windows.txt") == 0o644
+    assert mode("locked") == 0o755
+    assert mode("locked/run") == 0o744
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_extracted_content_is_removable_by_other_users(tmp_path):
+    source_zip = str(tmp_path / f"client_{uuid.uuid4().hex}.zip")
+    with zipfile.ZipFile(source_zip, "w") as zip_file:
+        zip_file.writestr(
+            _zip_info("my_addon/__init__.py", 0o100644), "VALUE = 1\n"
+        )
+        zip_file.writestr(_zip_info("my_addon/bin/", 0o40755), "")
+        zip_file.writestr(
+            _zip_info("my_addon/bin/tool.sh", 0o100755), "#!/bin/sh\n"
+        )
+        # Parent directory without its own entry
+        zip_file.writestr(
+            _zip_info("my_addon/sub/data.txt", 0o100444), "data"
+        )
+
+    old_umask = os.umask(0o022)
+    try:
+        item = _make_dist_item(tmp_path, source_zip)
+        _run(item)
+    finally:
+        os.umask(old_umask)
+
+    assert item.state == UpdateState.UPDATED
+    addon_dir = tmp_path / "addons" / ADDON_DIRNAME
+
+    def mode(name):
+        return os.stat(addon_dir / name).st_mode & 0o777
+
+    for dirname in ("my_addon", "my_addon/bin", "my_addon/sub"):
+        assert mode(dirname) == 0o777, dirname
+    assert mode("my_addon/__init__.py") == 0o666
+    assert mode("my_addon/bin/tool.sh") == 0o777
+    assert mode("my_addon/sub/data.txt") == 0o666

@@ -395,6 +395,38 @@ def change_permissions_recursive(path: str, mode: int = 0o777) -> None:
             os.chmod(filepath, mode)
 
 
+def _make_extracted_content_shared(path: str) -> None:
+    """Allow any user to remove or replace extracted content.
+
+    Directories get full access for everyone, files are readable and
+    writable by everyone. Executable files stay executable, other files
+    do not become executable. Symlinks are skipped.
+
+    This will raise PermissionError if chmod fails.
+
+    Args:
+        path (str): Path to the directory with extracted content.
+
+    """
+    if IS_WINDOWS or not os.path.isdir(path):
+        return
+
+    for root, dirnames, filenames in os.walk(path):
+        for dirname in dirnames:
+            dirpath = os.path.join(root, dirname)
+            if not os.path.islink(dirpath):
+                os.chmod(dirpath, 0o777)
+
+        for filename in filenames:
+            filepath = os.path.join(root, filename)
+            if os.path.islink(filepath):
+                continue
+            mode = 0o666
+            if os.stat(filepath).st_mode & 0o111:
+                mode = 0o777
+            os.chmod(filepath, mode)
+
+
 def _has_read_write(path: str) -> bool:
     return (
         os.access(path, os.W_OK)
@@ -1686,6 +1718,15 @@ class DistributionItem(BaseDistributionItem):
             )
             yield False
             return
+
+        # Any user must be able to remove the content later, e.g. cleanup
+        #   of old versions on shared storage
+        try:
+            _make_extracted_content_shared(unzip_dirpath)
+        except PermissionError:
+            self.log.exception(
+                f"{self.item_label}: Permission denied for {unzip_dirpath}"
+            )
 
         source_progress.set_unzip_finished()
 
