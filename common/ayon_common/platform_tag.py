@@ -310,7 +310,7 @@ class PlatformIdentity:
     def to_data(self) -> dict[str, Optional[str]]:
         return {
             "platform": self.platform_name,
-            "distro": self.distro,
+            "distro_short": self.distro,
             "arch": self.arch,
             "platform_tag": self.platform_tag,
         }
@@ -451,7 +451,7 @@ def get_identity_from_build_info(
         return None
     distro = None
     if platform_name == "linux":
-        distro = sanitize_distro(build_info.get("distro"))
+        distro = sanitize_distro(build_info.get("distro_short"))
     return PlatformIdentity(
         platform_name,
         distro,

@@ -2392,7 +2392,7 @@ class AYONDistribution:
                 if item.version != expected_version:
                     continue
                 priority = identity.get_variant_priority(
-                    item.platform_name, item.distro, item.arch
+                    item.platform_name, item.distro_short, item.arch
                 )
                 if priority is None:
                     continue
@@ -2413,7 +2413,9 @@ class AYONDistribution:
 
         identity = self.platform_identity
         available_tags = sorted({
-            build_platform_tag(item.platform_name, item.distro, item.arch)
+            build_platform_tag(
+                item.platform_name, item.distro_short, item.arch
+            )
             for item in self.installer_items
             if (
                 item.version == expected_version

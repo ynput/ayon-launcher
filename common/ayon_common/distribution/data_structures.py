@@ -8,16 +8,16 @@ from typing import Any, Literal, Union, Optional
 PlatformName = Literal["windows", "linux", "darwin"]
 
 
-def _get_distro(data: dict[str, Any]) -> Optional[str]:
+def _get_distro_short(data: dict[str, Any]) -> Optional[str]:
     """Linux distribution of installer or dependency package.
 
-    Server 1.15.10 used 'distroShort' key, newer servers use 'distro'.
+    Server returns it as 'distroShort' (available since AYON server 1.15.10).
 
     """
-    distro = data.get("distro")
-    if distro is None:
-        distro = data.get("distroShort")
-    return distro or None
+    distro_short = data.get("distroShort")
+    if distro_short is None:
+        distro_short = data.get("distro_short")
+    return distro_short or None
 
 
 class UrlType(Enum):
@@ -226,7 +226,7 @@ class DependencyItem:
     unknown_sources: list[dict[str, Any]]
     source_addons: dict[str, str]
     python_modules: dict[str, str]
-    distro: Optional[str] = None
+    distro_short: Optional[str] = None
     arch: Optional[str] = None
 
     @classmethod
@@ -250,7 +250,7 @@ class DependencyItem:
             checksum_algorithm=package.get("checksumAlgorithm", "sha256"),
             source_addons=package["sourceAddons"],
             python_modules=package["pythonModules"],
-            distro=_get_distro(package),
+            distro_short=_get_distro_short(package),
             arch=package.get("arch"),
         )
 
@@ -268,7 +268,7 @@ class Installer:
     runtime_python_modules: dict[str, str]
     sources: list[SourceInfo]
     unknown_sources: list[dict[str, Any]]
-    distro: Optional[str] = None
+    distro_short: Optional[str] = None
     arch: Optional[str] = None
 
     @classmethod
@@ -298,7 +298,7 @@ class Installer:
             runtime_python_modules=runtime_python_modules,
             sources=sources,
             unknown_sources=unknown_sources,
-            distro=_get_distro(installer_info),
+            distro_short=_get_distro_short(installer_info),
             arch=installer_info.get("arch"),
         )
 

@@ -924,7 +924,7 @@ def store_base_metadata(
     metadata = {
         "version": ayon_version,
         "platform": identity.platform_name,
-        "distro": identity.distro,
+        "distro_short": identity.distro,
         "arch": identity.arch,
         "python_version": platform.python_version(),
         "python_modules": get_uv_packages(),
@@ -1055,7 +1055,7 @@ def _create_windows_installer(
     installer_root: Path,
     build_content_root: Path,
     ayon_version: str,
-    _distro: Optional[str],
+    _distro_short: Optional[str],
     arch: Optional[str],
     pyside2_used: bool,
 ) -> Path:
@@ -1103,13 +1103,13 @@ def _create_linux_installer(
     installer_root: Path,
     build_content_root: Path,
     ayon_version: str,
-    distro: Optional[str],
+    distro_short: Optional[str],
     arch: Optional[str],
     pyside2_used: bool,
 ) -> Path:
     """Create a Linux installer (.tar.gz) containing the desktop application.
 
-    Filename is 'AYON-{version}-linux-{distro}-{arch}[-pyside2].tar.gz'
+    Filename is 'AYON-{version}-linux-{distro_short}-{arch}[-pyside2].tar.gz'
         and the top folder in the archive is the basename of the file.
 
     Returns:
@@ -1117,7 +1117,7 @@ def _create_linux_installer(
 
     """
     parts = [f"AYON-{ayon_version}", "linux"]
-    parts.extend(part for part in (distro, arch) if part)
+    parts.extend(part for part in (distro_short, arch) if part)
     if pyside2_used:
         parts.append("pyside2")
     basename = "-".join(parts)
@@ -1155,7 +1155,7 @@ def _create_darwin_installer(
     installer_root: Path,
     _build_content_root: Path,
     ayon_version: str,
-    _distro: Optional[str],
+    _distro_short: Optional[str],
     arch: Optional[str],
     pyside2_used: bool,
 ) -> Path:
@@ -1268,8 +1268,7 @@ def create_installer(ayon_root: Path, build_root: Path) -> None:
     """
     metadata = get_build_metadata(build_root)
     ayon_version = metadata["version"]
-    # Backwards compatibility for metadata created by older build script
-    distro = metadata.get("distro", metadata.get("distro_short"))
+    distro_short = metadata.get("distro_short")
     arch = metadata.get("arch")
     pyside2_used = "PySide2" in metadata["runtime_python_modules"]
     build_content_root = get_build_content_root(build_root, ayon_version)
@@ -1284,7 +1283,7 @@ def create_installer(ayon_root: Path, build_root: Path) -> None:
         installer_root,
         build_content_root,
         ayon_version,
-        distro,
+        distro_short,
         arch,
         pyside2_used,
     )

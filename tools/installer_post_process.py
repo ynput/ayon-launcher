@@ -59,24 +59,23 @@ class InstallerInfo:
     size: int
     python_modules: dict[str, str]
     runtime_python_modules: dict[str, str]
-    distro: Union[str, None] = None
+    distro_short: Union[str, None] = None
     arch: Union[str, None] = None
 
     @property
     def platform_tag(self) -> str:
         parts = [self.platform]
-        parts.extend(part for part in (self.distro, self.arch) if part)
+        parts.extend(part for part in (self.distro_short, self.arch) if part)
         return "-".join(parts)
 
     @classmethod
     def from_metadata(
         cls, metadata: dict[str, Any], installer_path: str
     ) -> "InstallerInfo":
-        # Backwards compatibility for metadata created by older build script
-        distro = metadata.get("distro", metadata.get("distro_short"))
+        distro_short = metadata.get("distro_short")
         platform_name = metadata["platform"]
         if platform_name != "linux":
-            distro = None
+            distro_short = None
         return cls(
             version=metadata["version"],
             platform=platform_name,
@@ -88,7 +87,7 @@ class InstallerInfo:
             size=metadata["size"],
             python_modules=metadata["python_modules"],
             runtime_python_modules=metadata["runtime_python_modules"],
-            distro=distro or None,
+            distro_short=distro_short or None,
             arch=metadata.get("arch") or None,
         )
 
@@ -184,14 +183,17 @@ def create_connection(
 def _server_installer_to_info(
     server_installer: dict[str, Any], installer_info: InstallerInfo
 ) -> InstallerInfo:
+    # Older servers do not support platform variants, they ignore
+    #   'distroShort' and 'arch' so they can't be compared
+    distro_short = installer_info.distro_short
+    for key in ("distroShort", "distro_short"):
+        if key in server_installer:
+            distro_short = server_installer[key] or None
+            break
+
+    arch = installer_info.arch
     if "arch" in server_installer:
-        distro = server_installer.get("distro")
-        arch = server_installer.get("arch")
-    else:
-        # Server does not support platform variants, it ignores 'distro'
-        #   and 'arch' so they can't be compared
-        distro = installer_info.distro
-        arch = installer_info.arch
+        arch = server_installer["arch"] or None
 
     return InstallerInfo(
         version=server_installer.get("version"),
@@ -205,7 +207,7 @@ def _server_installer_to_info(
         python_modules=server_installer.get("pythonModules"),
         runtime_python_modules=(
             server_installer.get("runtimePythonModules")),
-        distro=distro,
+        distro_short=distro_short,
         arch=arch,
     )
 
@@ -237,7 +239,7 @@ def _find_matching_installer(
         if (
             server_info.version == installer_info.version
             and server_info.platform == installer_info.platform
-            and server_info.distro == installer_info.distro
+            and server_info.distro_short == installer_info.distro_short
             and server_info.arch == installer_info.arch
         ):
             return server_info
@@ -271,7 +273,8 @@ def create_installer(
         f" ({installer_info.platform_tag})"
         f" on server {installer_info.filename}"
     )
-    # Create body here, 'ayon_api' might not support 'distro' and 'arch'
+    # Create body here, 'ayon_api' might not support 'distro_short'
+    #   and 'arch'
     body = {
         "filename": installer_info.filename,
         "version": installer_info.version,
@@ -285,8 +288,8 @@ def create_installer(
         "checksumAlgorithm": installer_info.checksum_algorithm,
         "size": installer_info.size,
     }
-    if installer_info.distro:
-        body["distro"] = installer_info.distro
+    if installer_info.distro_short:
+        body["distroShort"] = installer_info.distro_short
     if installer_info.arch:
         body["arch"] = installer_info.arch
     response = api.post("desktop/installers", **body)

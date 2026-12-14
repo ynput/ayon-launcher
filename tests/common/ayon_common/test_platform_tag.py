@@ -161,7 +161,7 @@ def test_build_info_identity(tmp_path):
             {
                 "version": "1.8.0",
                 "platform": "linux",
-                "distro": "rocky9",
+                "distro_short": "rocky9",
                 "arch": "x86_64",
             },
             stream,
@@ -180,7 +180,9 @@ def test_build_info_identity(tmp_path):
     )
 
 
-def _installer(filename, platform_name, distro=None, arch=None, **kwargs):
+def _installer(
+    filename, platform_name, distro_short=None, arch=None, **kwargs
+):
     data = {
         "filename": filename,
         "version": "1.8.0",
@@ -193,15 +195,15 @@ def _installer(filename, platform_name, distro=None, arch=None, **kwargs):
         "runtimePythonModules": {},
         "sources": [{"type": "server"}],
     }
-    if distro:
-        data["distro"] = distro
+    if distro_short:
+        data["distroShort"] = distro_short
     if arch:
         data["arch"] = arch
     data.update(kwargs)
     return data
 
 
-def _package(filename, platform_name, distro=None, arch=None):
+def _package(filename, platform_name, distro_short=None, arch=None):
     data = {
         "filename": filename,
         "platform": platform_name,
@@ -211,8 +213,8 @@ def _package(filename, platform_name, distro=None, arch=None):
         "sourceAddons": {},
         "pythonModules": {},
     }
-    if distro:
-        data["distro"] = distro
+    if distro_short:
+        data["distroShort"] = distro_short
     if arch:
         data["arch"] = arch
     return data
@@ -334,7 +336,10 @@ def test_installer_item(tmp_path, distribution_env, identity, expected):
 
 
 def test_installer_item_legacy_server(tmp_path, distribution_env):
-    """Server without platform variants does not return distro and arch."""
+    """Server without platform variants does not return 'distroShort'
+        and 'arch'.
+
+    """
     installers = [_installer("AYON-1.8.0-macos.dmg", "darwin")]
     distribution = _create_distribution(
         tmp_path, PlatformIdentity("darwin", None, "arm64"), installers
