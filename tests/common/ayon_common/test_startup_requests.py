@@ -242,8 +242,9 @@ def _mock_dependency_packages(monkeypatch):
         ("done", "done", "new", True),
         (None, "done", "legacy", True),
         ("moving", "done", "legacy", True),
-        # Older launcher is distributing to legacy directory
-        (None, "moving", "legacy", False),
+        # Older launcher is distributing to legacy directory, it is not
+        #   taken over
+        (None, "moving", "new", False),
     ],
 )
 def test_dependency_package_target_dir(
@@ -289,6 +290,29 @@ def test_dependency_package_legacy_dir_autofix(
     assert dist_item.target_dirpath == str(legacy_dir)
     assert dist_item.state == control.UpdateState.UPDATED
     assert control._read_progress_file(str(legacy_dir))["state"] == "done"
+
+
+@pytest.mark.parametrize("legacy_state", ["moving", "failed"])
+def test_dependency_package_legacy_dir_in_progress(
+    monkeypatch, tmp_path, distribution_env, legacy_state
+):
+    """Legacy directory of other process is not autofixed or taken over."""
+    _mock_dependency_packages(monkeypatch)
+    dependency_dir = tmp_path / "dependency_packages"
+    legacy_dir = dependency_dir / PACKAGE_FILENAME
+    (legacy_dir / "dependencies").mkdir(parents=True)
+    _store_progress(str(legacy_dir), legacy_state)
+    with open(dependency_dir / "dependency.json", "w") as stream:
+        json.dump({PACKAGE_FILENAME: {}}, stream)
+
+    dist_item = _create_distribution(tmp_path).get_dependency_dist_item()
+    assert dist_item.target_dirpath == str(
+        dependency_dir / os.path.splitext(PACKAGE_FILENAME)[0]
+    )
+    assert dist_item.state == control.UpdateState.OUTDATED
+    assert control._read_progress_file(str(legacy_dir))["state"] == (
+        legacy_state
+    )
 
 
 def test_production_does_not_request_user(

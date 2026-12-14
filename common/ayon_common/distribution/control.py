@@ -3220,12 +3220,9 @@ class AYONDistribution:
             pass
 
         elif legacy_progress_info:
-            # Older launcher is distributing to legacy directory, wait
-            #   for it instead of distributing the same package twice
-            if legacy_progress_info.get("state") != (
-                DistFileStates.failed.value
-            ):
-                package_dir = legacy_package_dir
+            # Older launcher is distributing to legacy directory (or
+            #   failed). Don't take it over, distribute to new directory.
+            pass
 
         else:
             # Autofix dependency packages extracted with old versions
