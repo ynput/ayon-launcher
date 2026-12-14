@@ -113,10 +113,32 @@ def add_server(url: str, username: str):
         json.dump(data, stream)
 
 
+def unset_last_server(url: str):
+    """Unset server url as last used server.
+
+    The url and username used for it are kept in servers information, so the
+    server is still offered on next login.
+
+    Args:
+        url (str): Server url.
+    """
+
+    if not url:
+        return
+
+    data = get_servers_info_data()
+    if data.get("last_server") != url:
+        return
+
+    data["last_server"] = None
+    with open(_get_servers_path(), "w") as stream:
+        json.dump(data, stream)
+
+
 def remove_server(url: str):
     """Remove server url from servers information.
 
-    This should be used on logout to completelly loose information about server
+    This should be used to completely lose information about server
     on the machine.
 
     Args:
@@ -451,7 +473,7 @@ def logout(url: str, token: str):
         token (str): Token which should be used to log out.
     """
 
-    remove_server(url)
+    unset_last_server(url)
     ayon_api.close_connection()
     ayon_api.set_environments(None, None)
     remove_token_cache(url, token)
