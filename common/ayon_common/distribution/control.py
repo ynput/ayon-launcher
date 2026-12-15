@@ -223,6 +223,31 @@ def _makedirs_shared(path: str):
         os.chmod(path, 0o777)
 
 
+def _get_dependency_package_dirnames(
+    filename: str
+) -> tuple[str, Optional[str]]:
+    """Directory names where dependency package is extracted.
+
+    Older launchers extracted the package to directory named after
+    the package file, e.g. 'package.zip'. Launchers 1.3.0+ also look
+    for directory without '.zip' extension, so the package is extracted
+    there now. Legacy directories are still used if they exist.
+
+    Args:
+        filename (str): Dependency package filename.
+
+    Returns:
+        tuple[str, Optional[str]]: Directory name and legacy directory
+            name. Legacy name is 'None' if the filename does not have
+            '.zip' extension.
+
+    """
+    basename, ext = os.path.splitext(filename)
+    if not basename or ext.lower() != ".zip":
+        return filename, None
+    return basename, filename
+
+
 def _has_dist_content(dist_dirpath: str) -> bool:
     """Directory contains something else than progress file."""
     try:
@@ -3201,15 +3226,15 @@ class AYONDistribution:
             return None
 
         # Same lookup as in '_prepare_dependency_progress'
-        progress_info = _read_progress_file(
-            os.path.join(self._dependency_dirpath, filename)
-        )
-        if not progress_info:
-            progress_info = _read_progress_file(os.path.join(
-                self._dependency_dirpath, os.path.splitext(filename)[0]
-            ))
-
-        if progress_info.get("state") != DistFileStates.done.value:
+        for dirname in _get_dependency_package_dirnames(filename):
+            if not dirname:
+                continue
+            progress_info = _read_progress_file(
+                os.path.join(self._dependency_dirpath, dirname)
+            )
+            if progress_info.get("state") == DistFileStates.done.value:
+                break
+        else:
             return None
 
         return DependencyItem(
@@ -3238,12 +3263,15 @@ class AYONDistribution:
             "name": package.filename,
             "platform": package.platform_name
         }
-        package_dir = os.path.join(
-            self._dependency_dirpath, package.filename
+        dirname, legacy_dirname = _get_dependency_package_dirnames(
+            package.filename
         )
-        # Future compatibility for dependency packages without .zip in dirname
-        new_basename = os.path.splitext(package.filename)[0]
-        new_package_dir = os.path.join(self._dependency_dirpath, new_basename)
+        package_dir = os.path.join(self._dependency_dirpath, dirname)
+        legacy_package_dir = None
+        if legacy_dirname:
+            legacy_package_dir = os.path.join(
+                self._dependency_dirpath, legacy_dirname
+            )
 
         download_dir = _get_dist_download_dir(uuid.uuid4().hex)
         unzip_dir = os.path.join(self._dependency_dirpath, uuid.uuid4().hex)
@@ -3253,30 +3281,44 @@ class AYONDistribution:
         self.log.debug(f"Checking {package.filename} in {package_dir}")
         state = UpdateState.OUTDATED
         progress_info = _read_progress_file(package_dir)
-        new_progress_info = _read_progress_file(new_package_dir)
-        if progress_info:
-            if progress_info.get("state") == DistFileStates.done.value:
-                state = UpdateState.UPDATED
+        legacy_progress_info = {}
+        if legacy_package_dir:
+            legacy_progress_info = _read_progress_file(legacy_package_dir)
 
-        elif new_progress_info:
-            if new_progress_info.get("state") == DistFileStates.done.value:
-                state = UpdateState.UPDATED
-                package_dir = new_package_dir
-
-        elif (
-            package.filename in metadata
-            and _has_dist_content(package_dir)
-            # Autofix dependency packages extracted with old versions
-            # - other process may have created the file meanwhile
-            and _create_progress_file(
-                package_dir,
-                uuid.uuid4().hex,
-                package.checksum,
-                package.checksum_algorithm,
-                state=DistFileStates.done,
-            )
-        ):
+        if progress_info.get("state") == DistFileStates.done.value:
             state = UpdateState.UPDATED
+
+        elif legacy_progress_info.get("state") == DistFileStates.done.value:
+            state = UpdateState.UPDATED
+            package_dir = legacy_package_dir
+
+        elif progress_info:
+            # Other process is distributing (or failed), continue there
+            pass
+
+        elif legacy_progress_info:
+            # Older launcher is distributing to legacy directory (or
+            #   failed). Don't take it over, distribute to new directory.
+            pass
+
+        else:
+            # Autofix dependency packages extracted with old versions
+            #   (before progress files were introduced)
+            autofix_dir = legacy_package_dir or package_dir
+            if (
+                package.filename in metadata
+                and _has_dist_content(autofix_dir)
+                # Other process may have created the file meanwhile
+                and _create_progress_file(
+                    autofix_dir,
+                    uuid.uuid4().hex,
+                    package.checksum,
+                    package.checksum_algorithm,
+                    state=DistFileStates.done,
+                )
+            ):
+                state = UpdateState.UPDATED
+                package_dir = autofix_dir
 
         return DistributionItem(
             package_dir,

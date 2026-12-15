@@ -197,6 +197,124 @@ def test_missing_dependency_package_requests_server(
     assert dist_item.sources
 
 
+@pytest.mark.parametrize(
+    "filename, expected",
+    [
+        ("package.zip", ("package", "package.zip")),
+        ("package.ZIP", ("package", "package.ZIP")),
+        ("package_1.2.zip", ("package_1.2", "package_1.2.zip")),
+        ("package_1.2", ("package_1.2", None)),
+        ("package.tar.gz", ("package.tar.gz", None)),
+        (".zip", (".zip", None)),
+    ],
+)
+def test_dependency_package_dirnames(filename, expected):
+    assert control._get_dependency_package_dirnames(filename) == expected
+
+
+def _mock_dependency_packages(monkeypatch):
+    def get_dependency_packages():
+        return {"packages": [{
+            "filename": PACKAGE_FILENAME,
+            "platform": PLATFORM_NAME,
+            "checksum": "abc",
+            "checksumAlgorithm": "sha256",
+            "sources": [{"type": "server"}],
+            "sourceAddons": {},
+            "pythonModules": {},
+        }]}
+
+    monkeypatch.setattr(
+        control.ayon_api, "get_dependency_packages", get_dependency_packages
+    )
+    monkeypatch.setattr(
+        control.ayon_api, "get_server_api_connection", FakeConnection
+    )
+
+
+@pytest.mark.parametrize(
+    "new_state, legacy_state, expected_dirname, expected_updated",
+    [
+        # New packages are extracted to directory without '.zip'
+        (None, None, "new", False),
+        (None, "failed", "new", False),
+        ("moving", "moving", "new", False),
+        ("done", "done", "new", True),
+        (None, "done", "legacy", True),
+        ("moving", "done", "legacy", True),
+        # Older launcher is distributing to legacy directory, it is not
+        #   taken over
+        (None, "moving", "new", False),
+    ],
+)
+def test_dependency_package_target_dir(
+    monkeypatch,
+    tmp_path,
+    distribution_env,
+    new_state,
+    legacy_state,
+    expected_dirname,
+    expected_updated,
+):
+    _mock_dependency_packages(monkeypatch)
+    dirpaths = {
+        "new": tmp_path / "dependency_packages" / (
+            os.path.splitext(PACKAGE_FILENAME)[0]
+        ),
+        "legacy": tmp_path / "dependency_packages" / PACKAGE_FILENAME,
+    }
+    if new_state is not None:
+        _store_progress(str(dirpaths["new"]), new_state)
+    if legacy_state is not None:
+        _store_progress(str(dirpaths["legacy"]), legacy_state)
+
+    dist_item = _create_distribution(tmp_path).get_dependency_dist_item()
+    assert dist_item.target_dirpath == str(dirpaths[expected_dirname])
+    assert (
+        dist_item.state == control.UpdateState.UPDATED
+    ) == expected_updated
+
+
+def test_dependency_package_legacy_dir_autofix(
+    monkeypatch, tmp_path, distribution_env
+):
+    """Package extracted by launcher without progress files is used."""
+    _mock_dependency_packages(monkeypatch)
+    dependency_dir = tmp_path / "dependency_packages"
+    legacy_dir = dependency_dir / PACKAGE_FILENAME
+    (legacy_dir / "dependencies").mkdir(parents=True)
+    with open(dependency_dir / "dependency.json", "w") as stream:
+        json.dump({PACKAGE_FILENAME: {}}, stream)
+
+    dist_item = _create_distribution(tmp_path).get_dependency_dist_item()
+    assert dist_item.target_dirpath == str(legacy_dir)
+    assert dist_item.state == control.UpdateState.UPDATED
+    assert control._read_progress_file(str(legacy_dir))["state"] == "done"
+
+
+@pytest.mark.parametrize("legacy_state", ["moving", "failed"])
+def test_dependency_package_legacy_dir_in_progress(
+    monkeypatch, tmp_path, distribution_env, legacy_state
+):
+    """Legacy directory of other process is not autofixed or taken over."""
+    _mock_dependency_packages(monkeypatch)
+    dependency_dir = tmp_path / "dependency_packages"
+    legacy_dir = dependency_dir / PACKAGE_FILENAME
+    (legacy_dir / "dependencies").mkdir(parents=True)
+    _store_progress(str(legacy_dir), legacy_state)
+    with open(dependency_dir / "dependency.json", "w") as stream:
+        json.dump({PACKAGE_FILENAME: {}}, stream)
+
+    dist_item = _create_distribution(tmp_path).get_dependency_dist_item()
+    assert dist_item.target_dirpath == str(
+        dependency_dir / os.path.splitext(PACKAGE_FILENAME)[0]
+    )
+    assert dist_item.state == control.UpdateState.OUTDATED
+    assert control._read_progress_file(str(legacy_dir))["state"] == (
+        legacy_state
+    )
+
+
 def test_production_does_not_request_user(
     monkeypatch, tmp_path, distribution_env
 ):

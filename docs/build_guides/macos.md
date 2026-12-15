@@ -43,7 +43,7 @@ Easy way of installing everything necessary is to use [Homebrew](https://brew.sh
    brew install openssl readline sqlite3 xz zlib
 
    # replace with up-to-date 3.11.x version
-   uv python install 3.11.9
+   uv python install 3.11.18
    ```
 
 ## Build
