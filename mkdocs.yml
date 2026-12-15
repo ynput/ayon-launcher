@@ -4,5 +4,9 @@ repo_url: https://github.com/ynput/ayon-launcher
 nav:
   - Home: index.md
   - License: license.md
+  - Build Guides:
+    - Windows: build_guides/windows.md
+    - Linux: build_guides/linux.md
+    - macOS: build_guides/macos.md
 extra:
   document_root_files: true
