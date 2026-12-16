@@ -365,10 +365,15 @@ def test_missing_installer_variant(tmp_path, distribution_env):
 
 PACKAGES = [
     _package("package_windows.zip", "windows"),
+    _package("package_darwin.zip", "darwin"),
     _package("package_darwin_arm64.zip", "darwin", arch="arm64"),
+    _package("package_darwin_x86_64.zip", "darwin", arch="x86_64"),
     _package("package_linux.zip", "linux"),
     _package("package_linux_rocky9.zip", "linux", "rocky9"),
     _package("package_linux_rocky9_arm64.zip", "linux", "rocky9", "arm64"),
+    _package(
+        "package_linux_rocky9_x86_64.zip", "linux", "rocky9", "x86_64"
+    ),
 ]
 
 
@@ -425,6 +430,25 @@ PACKAGES = [
             },
             "package_linux.zip",
         ),
+        # Package of fallback key is built for other arch
+        (
+            PlatformIdentity("darwin", None, "arm64"),
+            {"darwin": "package_darwin_x86_64.zip"},
+            None,
+        ),
+        (
+            PlatformIdentity("linux", "rocky9", "arm64"),
+            {
+                "linux": "package_linux.zip",
+                "linux-rocky9": "package_linux_rocky9_x86_64.zip",
+            },
+            "package_linux.zip",
+        ),
+        (
+            PlatformIdentity("darwin", None, "x86_64"),
+            {"darwin": "package_darwin_x86_64.zip"},
+            "package_darwin_x86_64.zip",
+        ),
     ],
 )
 def test_dependency_package_item(
@@ -443,21 +467,26 @@ def test_dependency_package_item(
         assert item.filename == expected
 
 
+def _write_done_progress(tmp_path, dirname, **kwargs):
+    package_dir = tmp_path / "dependency_packages" / dirname
+    package_dir.mkdir(parents=True)
+    progress_info = {
+        "state": "done",
+        "progress_id": "test",
+        "checksum": "abc",
+        "checksum_algorithm": "sha256",
+    }
+    progress_info.update(kwargs)
+    with open(package_dir / "dist_progress.json", "w") as stream:
+        json.dump(progress_info, stream)
+
+
 def test_distributed_dependency_package_uses_fallback(
     tmp_path, distribution_env
 ):
-    package_dir = tmp_path / "dependency_packages" / "package_linux_rocky9"
-    package_dir.mkdir(parents=True)
-    with open(package_dir / "dist_progress.json", "w") as stream:
-        json.dump(
-            {
-                "state": "done",
-                "progress_id": "test",
-                "checksum": "abc",
-                "checksum_algorithm": "sha256",
-            },
-            stream,
-        )
+    _write_done_progress(
+        tmp_path, "package_linux_rocky9", distro_short="rocky9", arch=None
+    )
     distribution = _create_distribution(
         tmp_path,
         PlatformIdentity("linux", "rocky9", "x86_64"),
@@ -469,3 +498,78 @@ def test_distributed_dependency_package_uses_fallback(
     item = distribution._get_distributed_dependency_package()
     assert item.filename == "package_linux_rocky9.zip"
     assert item.platform_name == "linux"
+
+
+def test_distributed_dependency_package_of_other_arch(
+    tmp_path, distribution_env
+):
+    """Package of fallback key distributed by launcher of other arch."""
+    _write_done_progress(
+        tmp_path, "package_darwin", distro_short=None, arch="x86_64"
+    )
+    distribution = _create_distribution(
+        tmp_path,
+        PlatformIdentity("darwin", None, "arm64"),
+        packages=PACKAGES,
+        dependency_packages={"darwin": "package_darwin.zip"},
+    )
+    assert distribution._get_distributed_dependency_package() is None
+    # Server does not know arch of the package, detected arch is used
+    assert distribution.dependency_package_item is None
+
+
+def test_distributed_dependency_package_by_older_launcher(
+    tmp_path, distribution_env
+):
+    """Progress file of older launcher doesn't have variant of package."""
+    _write_done_progress(tmp_path, "package_darwin")
+    _write_done_progress(tmp_path, "package_darwin_arm64")
+
+    # Server has to tell for which variant package of fallback key is
+    distribution = _create_distribution(
+        tmp_path,
+        PlatformIdentity("darwin", None, "arm64"),
+        dependency_packages={"darwin": "package_darwin.zip"},
+    )
+    assert distribution._get_distributed_dependency_package() is None
+
+    # Package of exact key is validated by server
+    distribution = _create_distribution(
+        tmp_path,
+        PlatformIdentity("darwin", None, "arm64"),
+        dependency_packages={"darwin-arm64": "package_darwin_arm64.zip"},
+    )
+    item = distribution._get_distributed_dependency_package()
+    assert item.filename == "package_darwin_arm64.zip"
+
+
+def test_validate_dependency_package_content(tmp_path, distribution_env):
+    distribution = _create_distribution(
+        tmp_path, PlatformIdentity("darwin", None, "arm64")
+    )
+    content_dir = tmp_path / "content"
+    lib_dir = content_dir / "dependencies" / "pkg"
+    lib_dir.mkdir(parents=True)
+    lib_path = lib_dir / "_core.so"
+    # Mach-O x86_64
+    lib_path.write_bytes(
+        bytes.fromhex("cffaedfe07000001") + b"\x00" * 24
+    )
+
+    progress_metadata = {"distro_short": None, "arch": None}
+    with pytest.raises(control.DistributionContentError) as exc_info:
+        distribution._validate_dependency_package_content(
+            "package_darwin.zip", progress_metadata, str(content_dir)
+        )
+    message = str(exc_info.value)
+    assert "x86_64" in message
+    assert "darwin-arm64" in message
+
+    # Mach-O arm64, detected arch is stored to progress file
+    lib_path.write_bytes(
+        bytes.fromhex("cffaedfe0c000001") + b"\x00" * 24
+    )
+    distribution._validate_dependency_package_content(
+        "package_darwin.zip", progress_metadata, str(content_dir)
+    )
+    assert progress_metadata["arch"] == "arm64"

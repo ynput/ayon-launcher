@@ -32,7 +32,7 @@ import sys
 import json
 import platform
 from dataclasses import dataclass
-from typing import Optional, Any, Mapping
+from typing import Optional, Any
 
 PLATFORM_TAG_ENV_KEY = "AYON_LAUNCHER_PLATFORM_TAG"
 # Filename of file with build information stored next to the executable
@@ -314,33 +314,6 @@ class PlatformIdentity:
             "arch": self.arch,
             "platform_tag": self.platform_tag,
         }
-
-
-def find_platform_tag_value(
-    mapping: Mapping[str, Any],
-    identity: PlatformIdentity,
-) -> tuple[Optional[str], Any]:
-    """Find value in mapping by platform tag using fallback chain.
-
-    First tag that exists in mapping with non-empty value wins.
-
-    Args:
-        mapping (Mapping[str, Any]): Values by platform tag, e.g.
-            'dependencyPackages' of a bundle.
-        identity (PlatformIdentity): Identity to look for.
-
-    Returns:
-        tuple[Optional[str], Any]: Used platform tag and the value. Both are
-            'None' if nothing was found.
-
-    """
-    if not mapping:
-        return None, None
-    for tag in identity.fallback_tags:
-        value = mapping.get(tag)
-        if value:
-            return tag, value
-    return None, None
 
 
 def _detect_linux_distro() -> Optional[str]:

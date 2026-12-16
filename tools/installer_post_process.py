@@ -180,20 +180,45 @@ def create_connection(
     )
 
 
-def _server_installer_to_info(
-    server_installer: dict[str, Any], installer_info: InstallerInfo
-) -> InstallerInfo:
-    # Older servers do not support platform variants, they ignore
-    #   'distroShort' and 'arch' so they can't be compared
-    distro_short = installer_info.distro_short
-    for key in ("distroShort", "distro_short"):
-        if key in server_installer:
-            distro_short = server_installer[key] or None
-            break
+def _server_supports_variants(
+    server_installers: list[dict[str, Any]]
+) -> bool:
+    """Server can store more installers of one version and platform.
 
-    arch = installer_info.arch
-    if "arch" in server_installer:
-        arch = server_installer["arch"] or None
+    Servers with platform variants always return 'platformTag' of
+        installers, but they don't return 'distroShort' and 'arch' if they
+        are not set.
+
+    Args:
+        server_installers (list[dict[str, Any]]): Installers on server.
+
+    Returns:
+        bool: Server supports platform variants.
+
+    """
+    return any(
+        "platformTag" in server_installer
+        for server_installer in server_installers
+    )
+
+
+def _server_installer_to_info(
+    server_installer: dict[str, Any],
+    installer_info: InstallerInfo,
+    supports_variants: bool,
+) -> InstallerInfo:
+    if supports_variants:
+        # Missing value means the installer is generic
+        distro_short = server_installer.get("distroShort") or None
+        arch = server_installer.get("arch") or None
+    else:
+        # Older servers ignore 'arch', and 'distroShort' before 1.15.10,
+        #   so local values are used to be able to compare them
+        distro_short = (
+            server_installer.get("distroShort")
+            or installer_info.distro_short
+        )
+        arch = installer_info.arch
 
     return InstallerInfo(
         version=server_installer.get("version"),
@@ -215,10 +240,15 @@ def _server_installer_to_info(
 def _find_matching_installer(
     api: ayon_api.ServerAPI, installer_info: InstallerInfo
 ) -> Union[InstallerInfo, None]:
-    """Find installer on server matching the local installer.
+    """Find installer on server that would block the upload.
 
-    Installer matches when it has same version, platform, distro and arch,
-        or when it has same filename (filename is unique on server).
+    Installer with same version, platform, distro and arch is used first,
+        then installer with same filename (filename is unique on server).
+
+    Servers without platform variants allow only one installer of version
+        and platform, so installer of other distro or arch is used then.
+        Server with platform variants can have generic installer next to
+        the exact one, so it is not used.
 
     Args:
         api (ayon_api.ServerAPI): Server connection.
@@ -230,23 +260,37 @@ def _find_matching_installer(
     """
     server_installers: list[dict[str, Any]] = (
         api.get_installers()["installers"])
+    supports_variants = _server_supports_variants(server_installers)
 
     filename_match = None
+    version_match = None
     for server_installer in server_installers:
         server_info = _server_installer_to_info(
-            server_installer, installer_info
+            server_installer, installer_info, supports_variants
         )
+        if server_info.filename == installer_info.filename:
+            filename_match = server_info
+
         if (
-            server_info.version == installer_info.version
-            and server_info.platform == installer_info.platform
-            and server_info.distro_short == installer_info.distro_short
+            server_info.version != installer_info.version
+            or server_info.platform != installer_info.platform
+        ):
+            continue
+
+        if (
+            server_info.distro_short == installer_info.distro_short
             and server_info.arch == installer_info.arch
         ):
             return server_info
 
-        if server_info.filename == installer_info.filename:
-            filename_match = server_info
-    return filename_match
+        if version_match is None:
+            version_match = server_info
+
+    if filename_match is not None:
+        return filename_match
+    if not supports_variants:
+        return version_match
+    return None
 
 
 def create_installer(
@@ -256,16 +300,40 @@ def create_installer(
     if matched_installer is not None:
         if matched_installer == installer_info:
             return False
+
+        # Server without platform variants has installer of other variant
+        other_variant = (
+            matched_installer.filename != installer_info.filename
+            and matched_installer.platform_tag != installer_info.platform_tag
+        )
         if not force:
+            if other_variant:
+                raise RuntimeError(
+                    f"Server already has installer"
+                    f" {matched_installer.version} for"
+                    f" '{matched_installer.platform_tag}'"
+                    f" ({matched_installer.filename}). This server version"
+                    " supports only one installer per version and platform."
+                    " Use --force to replace it."
+                )
             raise RuntimeError(
                 "Installer already exists on server"
                 " but with different values."
                 " Use --force to overwrite it."
             )
-        print(
-            "Removing existing installer on server"
-            " because have different metadata"
-        )
+
+        if other_variant:
+            print(
+                f"Removing installer {matched_installer.filename}"
+                f" ({matched_installer.platform_tag}) from server, this"
+                " server version supports only one installer per version"
+                " and platform"
+            )
+        else:
+            print(
+                "Removing existing installer on server"
+                " because have different metadata"
+            )
         api.delete_installer(matched_installer.filename)
 
     print(

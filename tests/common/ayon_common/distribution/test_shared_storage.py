@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(ROOT_DIR, "common"))
 from ayon_common.distribution import control  # noqa: E402
 from ayon_common.distribution.control import (  # noqa: E402
     AYONDistribution,
+    DistributionContentError,
     DistributionItem,
     UpdateState,
 )
@@ -72,7 +73,8 @@ def _make_source_zip(tmp_path, files=None) -> str:
 
 
 def _make_dist_item(
-    tmp_path, source_zip, downloader=_CopyDownloader
+    tmp_path, source_zip, downloader=_CopyDownloader, sources_count=1,
+    **kwargs
 ) -> DistributionItem:
     factory = DownloadFactory()
     factory.register_format(UrlType.FILESYSTEM, downloader)
@@ -90,12 +92,16 @@ def _make_dist_item(
         checksum=None,
         checksum_algorithm=None,
         factory=factory,
-        sources=[LocalSourceInfo(type="filesystem", path=path)],
+        sources=[
+            LocalSourceInfo(type="filesystem", path=path)
+            for _ in range(sources_count)
+        ],
         downloader_data={
             "type": "addon", "name": "my_addon", "version": "1.0.0"
         },
         item_label=ADDON_DIRNAME,
         progress_dir=target_dir,
+        **kwargs
     )
 
 
@@ -193,3 +199,59 @@ def test_shared_dirs_are_writable_by_other_users(tmp_path):
         tmp_path / "addons" / ADDON_DIRNAME,
     ):
         assert os.stat(path).st_mode & 0o777 == 0o777, path
+
+
+def test_content_validator_stores_metadata(tmp_path):
+    source_zip = _make_source_zip(tmp_path)
+    progress_metadata = {"arch": None}
+    validated = []
+
+    def validator(dirpath):
+        validated.append(os.path.isfile(
+            os.path.join(dirpath, "my_addon", "__init__.py")
+        ))
+        progress_metadata["arch"] = "arm64"
+
+    item = _make_dist_item(
+        tmp_path,
+        source_zip,
+        progress_metadata=progress_metadata,
+        content_validator=validator,
+    )
+    _run(item)
+    assert item.state == UpdateState.UPDATED
+    assert validated == [True]
+    progress_info = control._read_progress_file(item.target_dirpath)
+    assert progress_info["state"] == "done"
+    assert progress_info["arch"] == "arm64"
+
+
+def test_content_validator_fails_without_other_sources(tmp_path):
+    source_zip = _make_source_zip(tmp_path)
+    downloads = []
+
+    class _Downloader(_CopyDownloader):
+        @classmethod
+        def download(cls, *args, **kwargs):
+            downloads.append(True)
+            return super().download(*args, **kwargs)
+
+    def validator(dirpath):
+        raise DistributionContentError("Built for other arch")
+
+    item = _make_dist_item(
+        tmp_path,
+        source_zip,
+        downloader=_Downloader,
+        sources_count=2,
+        content_validator=validator,
+    )
+    _run(item)
+    assert item.state == UpdateState.UPDATE_FAILED
+    assert item.error_message == "Built for other arch"
+    # Other sources have the same content
+    assert downloads == [True]
+    # Nothing is left in target directory
+    assert not os.path.exists(
+        os.path.join(item.target_dirpath, "my_addon")
+    )
