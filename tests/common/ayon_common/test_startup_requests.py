@@ -128,18 +128,17 @@ def _create_distribution(tmp_path, use_dev=False):
     )
 
 
-def _store_progress(dirpath, state="done"):
+def _store_progress(dirpath, state="done", **kwargs):
     os.makedirs(dirpath, exist_ok=True)
+    progress_info = {
+        "state": state,
+        "progress_id": "test",
+        "checksum": "abc",
+        "checksum_algorithm": "sha256",
+    }
+    progress_info.update(kwargs)
     with open(os.path.join(dirpath, "dist_progress.json"), "w") as stream:
-        json.dump(
-            {
-                "state": state,
-                "progress_id": "test",
-                "checksum": "abc",
-                "checksum_algorithm": "sha256",
-            },
-            stream,
-        )
+        json.dump(progress_info, stream)
 
 
 def _fail_request(*args, **kwargs):
@@ -157,11 +156,50 @@ def test_distributed_dependency_package_skips_server(
         control.ayon_api, "get_dependency_packages", _fail_request
     )
     package_dir = tmp_path / "dependency_packages" / dirname
-    _store_progress(str(package_dir))
+    # Variant of package is stored when it is distributed
+    _store_progress(str(package_dir), distro_short=None, arch=None)
 
     dist_item = _create_distribution(tmp_path).get_dependency_dist_item()
     assert dist_item.state == control.UpdateState.UPDATED
     assert not dist_item.need_distribution
+    assert dist_item.target_dirpath == str(package_dir)
+
+
+def test_package_distributed_by_older_launcher_requests_server(
+    monkeypatch, tmp_path, distribution_env
+):
+    """Older launchers don't store variant of package to progress file.
+
+    Package of plain platform key may be built for other arch, so server
+        has to tell it.
+    """
+    requested = []
+
+    def get_dependency_packages():
+        requested.append(True)
+        return {"packages": [{
+            "filename": PACKAGE_FILENAME,
+            "platform": PLATFORM_NAME,
+            "checksum": "abc",
+            "checksumAlgorithm": "sha256",
+            "sources": [{"type": "server"}],
+            "sourceAddons": {},
+            "pythonModules": {},
+        }]}
+
+    monkeypatch.setattr(
+        control.ayon_api, "get_dependency_packages", get_dependency_packages
+    )
+    package_dir = (
+        tmp_path
+        / "dependency_packages"
+        / os.path.splitext(PACKAGE_FILENAME)[0]
+    )
+    _store_progress(str(package_dir))
+
+    dist_item = _create_distribution(tmp_path).get_dependency_dist_item()
+    assert requested == [True]
+    assert dist_item.state == control.UpdateState.UPDATED
     assert dist_item.target_dirpath == str(package_dir)
 
 

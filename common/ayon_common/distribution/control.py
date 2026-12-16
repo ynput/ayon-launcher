@@ -14,6 +14,7 @@ import shutil
 import socket
 import platform
 import threading
+import functools
 import subprocess
 import dataclasses
 from enum import Enum
@@ -31,6 +32,12 @@ from ayon_common.utils import (
     get_executables_info_by_version,
     get_downloads_dir,
     calculate_file_checksum,
+)
+from ayon_common.platform_tag import (
+    PlatformIdentity,
+    get_launcher_identity,
+    is_executable_compatible,
+    build_platform_tag,
 )
 
 from .exceptions import BundleNotFoundError, InstallerDistributionError
@@ -50,6 +57,7 @@ from .downloaders import (
     get_default_download_factory,
     DownloadFactory,
 )
+from .native_binaries import get_native_binaries_info
 
 
 def _unknown_bool(self):
@@ -78,6 +86,13 @@ IS_WINDOWS = platform.system().lower() == "windows"
 
 class DistributionProgressInterupted(Exception):
     pass
+
+
+class DistributionContentError(Exception):
+    """Distributed content can't be used.
+
+    Other sources have the same content, so they are not tried.
+    """
 
 
 def _windows_dir_requires_permissions(dirpath: str) -> bool:
@@ -686,6 +701,9 @@ class BaseDistributionItem(ABC):
             other processes.
         logger (Optional[logging.Logger]): Logger object.
         change_permissions (bool): Change permissions of download directory.
+        progress_metadata (Optional[dict[str, Any]]): Information stored
+            to progress file when the item is distributed. Can be changed
+            during distribution.
 
     """
     def __init__(
@@ -701,6 +719,7 @@ class BaseDistributionItem(ABC):
         progress_dir: Optional[str] = None,
         logger: Optional[logging.Logger] = None,
         change_permissions: bool = True,
+        progress_metadata: Optional[dict[str, Any]] = None,
     ):
         if logger is None:
             logger = logging.getLogger(self.__class__.__name__)
@@ -714,6 +733,9 @@ class BaseDistributionItem(ABC):
         self.downloader_data: dict[str, Any] = downloader_data
         self.item_label: str = item_label
         self._change_permissions = change_permissions
+        if progress_metadata is None:
+            progress_metadata = {}
+        self.progress_metadata: dict[str, Any] = progress_metadata
 
         self._need_distribution = state != UpdateState.UPDATED
         self._current_source_progress = None
@@ -967,7 +989,7 @@ class BaseDistributionItem(ABC):
                 filepath, source_data, source_progress, downloader
             )
 
-        except DistributionProgressInterupted:
+        except (DistributionProgressInterupted, DistributionContentError):
             raise
 
         except Exception:
@@ -1002,6 +1024,7 @@ class BaseDistributionItem(ABC):
             progress_info["dist_finished"] = (
                 datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             )
+            progress_info.update(self.progress_metadata)
 
         if _update_own_progress_file(
             self._progress_dir, self._progress_id, _update
@@ -1624,13 +1647,22 @@ class DistributionItem(BaseDistributionItem):
         progress_dir (Optional[str]): Directory where progress is stored for
             other processes.
         logger (logging.Logger): Logger object.
+        content_validator (Optional[Callable[[str], None]]): Validates
+            unzipped content before it is moved to target directory.
+            Raises 'DistributionContentError' if content can't be used.
 
     """
     def __init__(
-        self, target_dirpath: str, unzip_temp_dir: str, *args, **kwargs
+        self,
+        target_dirpath: str,
+        unzip_temp_dir: str,
+        *args,
+        content_validator: Optional[Callable[[str], None]] = None,
+        **kwargs
     ):
         self.target_dirpath = target_dirpath
         self.unzip_temp_dir = unzip_temp_dir
+        self._content_validator = content_validator
         super().__init__(*args, **kwargs)
 
     @property
@@ -1688,6 +1720,14 @@ class DistributionItem(BaseDistributionItem):
             return
 
         source_progress.set_unzip_finished()
+
+        if self._content_validator is not None:
+            try:
+                self._content_validator(unzip_dirpath)
+            except DistributionContentError as exc:
+                source_progress.set_failed(str(exc))
+                shutil.rmtree(unzip_dirpath, ignore_errors=True)
+                raise
 
         # Other process may have taken over the progress file meanwhile,
         #   e.g. older launcher. Wait for it instead of changing the target.
@@ -1874,6 +1914,9 @@ class AYONDistribution:
             If not passed, 'is_dev_mode_enabled' is used as default value.
         skip_installer_dist (bool): Skip installer distribution. This
             is for testing purposes and for running from code.
+        platform_identity (Optional[PlatformIdentity]): Platform identity
+            used to pick installer and dependency package variant. Identity
+            of running launcher is used if not passed.
 
     """
     def __init__(
@@ -1892,8 +1935,10 @@ class AYONDistribution:
         use_dev: Optional[bool] = None,
         active_user: Optional[bool] = None,
         skip_installer_dist: bool = False,
+        platform_identity: Optional[PlatformIdentity] = None,
     ):
         self._log = None
+        self._platform_identity = platform_identity
 
         self._dist_started = False
 
@@ -2199,6 +2244,18 @@ class AYONDistribution:
         return self._installers_info
 
     @property
+    def platform_identity(self) -> PlatformIdentity:
+        """Platform identity used to pick installer and package variants.
+
+        Returns:
+            PlatformIdentity: Platform identity.
+
+        """
+        if self._platform_identity is None:
+            self._platform_identity = get_launcher_identity()
+        return self._platform_identity
+
+    @property
     def installer_items(self) -> list[Installer]:
         """Installers as objects.
 
@@ -2362,6 +2419,12 @@ class AYONDistribution:
             if os.path.exists(excutable):
                 path = excutable
 
+        # Do not use executable built for other platform variant
+        if path and not is_executable_compatible(
+            path, self.platform_identity
+        ):
+            path = None
+
         self._installer_executable = path
         return path
 
@@ -2379,20 +2442,53 @@ class AYONDistribution:
         final_item = None
         expected_version = self.expected_installer_version
         if expected_version:
-            final_item = next(
-                (
-                    item
-                    for item in self.installer_items
-                    if (
-                        item.version == expected_version
-                        and item.platform_name == platform.system().lower()
-                    )
-                ),
-                None
-            )
+            # Installer distro and arch must match the launcher, or be
+            #   'None' (generic). The most specific installer is used.
+            identity = self.platform_identity
+            best_priority = None
+            for item in self.installer_items:
+                if item.version != expected_version:
+                    continue
+                priority = identity.get_variant_priority(
+                    item.platform_name, item.distro_short, item.arch
+                )
+                if priority is None:
+                    continue
+                if best_priority is None or priority < best_priority:
+                    best_priority = priority
+                    final_item = item
 
         self._installer_item = final_item
         return final_item
+
+    def _get_missing_installer_message(self) -> str:
+        expected_version = self.expected_installer_version
+        if not expected_version:
+            return (
+                f"Bundle '{self.project_bundle_name_to_use}'"
+                " does not have set installer version to use."
+            )
+
+        identity = self.platform_identity
+        available_tags = sorted({
+            build_platform_tag(
+                item.platform_name, item.distro_short, item.arch
+            )
+            for item in self.installer_items
+            if (
+                item.version == expected_version
+                and item.platform_name == identity.platform_name
+            )
+        })
+        message = (
+            f"AYON launcher {expected_version} required by bundle"
+            f" '{self.project_bundle_name_to_use}' is not available"
+            f" for platform '{identity.platform_tag}'."
+        )
+        if available_tags:
+            joined_tags = ", ".join(available_tags)
+            message += f" Available variants: {joined_tags}."
+        return message
 
     def distribute_installer(self):
         """Distribute installer."""
@@ -2400,10 +2496,7 @@ class AYONDistribution:
         installer_item = self.installer_item
         if installer_item is None:
             self._installer_executable = None
-            self._installer_dist_error = (
-                f"Bundle '{self.project_bundle_name_to_use}'"
-                " does not have set installer version to use."
-            )
+            self._installer_dist_error = self._get_missing_installer_message()
             return
 
         downloader_data = {
@@ -2558,16 +2651,149 @@ class AYONDistribution:
 
         """
         if self._dependency_package_item is NOT_SET:
-            dependency_package_item = None
-            bundle = self.project_bundle_to_use
-            if bundle is not None:
-                package_name = bundle.dependency_packages.get(
-                    platform.system().lower()
-                )
-                dependency_package_item = self.dependency_packages_items.get(
-                    package_name)
-            self._dependency_package_item = dependency_package_item
+            self._dependency_package_item = self._find_dependency_package()
         return self._dependency_package_item
+
+    def _find_dependency_package(self) -> Optional[DependencyItem]:
+        for tag, filename in self._iter_bundle_dependency_packages():
+            package = self.dependency_packages_items.get(filename)
+            if package is None:
+                self.log.warning(
+                    f"Dependency package '{filename}' of platform tag"
+                    f" '{tag}' is not available on server."
+                )
+                return None
+
+            arch = package.arch
+            if not arch:
+                # Packages created before platform variants don't have
+                #   arch, it is detected when they are distributed
+                progress_info = self._get_distributed_progress_info(
+                    filename
+                )
+                if progress_info:
+                    arch = progress_info.get("arch")
+
+            if self._is_dependency_package_compatible(
+                tag, filename, package.distro_short, arch
+            ):
+                return package
+        return None
+
+    def _iter_bundle_dependency_packages(
+        self
+    ) -> Generator[tuple[str, str], None, None]:
+        """Dependency packages of bundle for current platform.
+
+        Bundle has dependency packages by platform tag. The tags are checked
+            from the most specific to generic platform name, e.g.
+            'linux-rocky9-x86_64', 'linux-rocky9', 'linux-x86_64', 'linux'.
+
+        Package of less specific tag may be built for other distro or arch,
+            so caller has to validate it and continue with next package.
+
+        Returns:
+            Generator[tuple[str, str], None, None]: Platform tag and
+                package filename.
+
+        """
+        bundle = self.project_bundle_to_use
+        if bundle is None or not bundle.dependency_packages:
+            return
+
+        for tag in self.platform_identity.fallback_tags:
+            filename = bundle.dependency_packages.get(tag)
+            if filename:
+                yield tag, filename
+
+    def _is_dependency_package_compatible(
+        self,
+        tag: str,
+        filename: str,
+        distro: Optional[str],
+        arch: Optional[str],
+    ) -> bool:
+        identity = self.platform_identity
+        if identity.get_variant_priority(
+            identity.platform_name, distro, arch
+        ) is not None:
+            self.log.debug(
+                f"Using dependency package '{filename}'"
+                f" of platform tag '{tag}'."
+            )
+            return True
+
+        package_tag = build_platform_tag(identity.platform_name, distro, arch)
+        self.log.warning(
+            f"Skipping dependency package '{filename}' of platform tag"
+            f" '{tag}'. It is built for '{package_tag}',"
+            f" but this AYON launcher is '{identity.platform_tag}'."
+        )
+        return False
+
+    def _get_distributed_progress_info(
+        self, filename: str
+    ) -> Optional[dict[str, Any]]:
+        """Progress file of dependency package if it is distributed.
+
+        Args:
+            filename (str): Package filename.
+
+        Returns:
+            Optional[dict[str, Any]]: Progress information or 'None' if the
+                package is not distributed.
+
+        """
+        for dirname in _get_dependency_package_dirnames(filename):
+            if not dirname:
+                continue
+            progress_info = _read_progress_file(
+                os.path.join(self._dependency_dirpath, dirname)
+            )
+            if progress_info.get("state") == DistFileStates.done.value:
+                return progress_info
+        return None
+
+    def _validate_dependency_package_content(
+        self,
+        filename: str,
+        progress_metadata: dict[str, Any],
+        dirpath: str,
+    ):
+        """Validate arch of binaries in package without arch in metadata.
+
+        Detected arch is stored to progress file, so processes on other
+            machines using the same storage don't use the package if they
+            have different arch.
+
+        Args:
+            filename (str): Package filename.
+            progress_metadata (dict[str, Any]): Metadata stored to progress
+                file.
+            dirpath (str): Directory with unzipped package.
+
+        Raises:
+            DistributionContentError: Package is built for other arch.
+
+        """
+        identity = self.platform_identity
+        if not identity.arch:
+            return
+
+        info = get_native_binaries_info(dirpath)
+        if not info.is_built_for(identity.arch):
+            archs = sorted(info.thin_archs)
+            example = info.thin_archs[archs[0]][0]
+            raise DistributionContentError(
+                f"Dependency package '{filename}' contains binaries for"
+                f" {', '.join(archs)} (e.g. '{example}'), but this AYON"
+                f" launcher is {identity.arch}. Ask your administrator to"
+                " set a dependency package for"
+                f" '{identity.platform_tag}' in the bundle."
+            )
+
+        if identity.arch in info.thin_archs:
+            progress_metadata["arch"] = identity.arch
 
     def get_addon_dist_items(self) -> list[dict[str, Any]]:
         """Addon distribution items.
@@ -3139,37 +3365,38 @@ class AYONDistribution:
                 'None' if the package is not distributed.
 
         """
-        bundle = self.project_bundle_to_use
-        if bundle is None:
-            return None
+        identity = self.platform_identity
+        for tag, filename in self._iter_bundle_dependency_packages():
+            progress_info = self._get_distributed_progress_info(filename)
+            if progress_info is None:
+                return None
 
-        platform_name = platform.system().lower()
-        filename = bundle.dependency_packages.get(platform_name)
-        if not filename:
-            return None
+            # Package distributed by older launcher, server has to tell
+            #   for which variant it is. Package of exact platform tag
+            #   is validated by server.
+            if "arch" not in progress_info:
+                if tag != identity.platform_tag:
+                    return None
 
-        # Same lookup as in '_prepare_dependency_progress'
-        for dirname in _get_dependency_package_dirnames(filename):
-            if not dirname:
+            elif not self._is_dependency_package_compatible(
+                tag,
+                filename,
+                progress_info.get("distro_short"),
+                progress_info.get("arch"),
+            ):
                 continue
-            progress_info = _read_progress_file(
-                os.path.join(self._dependency_dirpath, dirname)
-            )
-            if progress_info.get("state") == DistFileStates.done.value:
-                break
-        else:
-            return None
 
-        return DependencyItem(
-            filename=filename,
-            platform_name=platform_name,
-            checksum=progress_info.get("checksum"),
-            checksum_algorithm=progress_info.get("checksum_algorithm"),
-            sources=[],
-            unknown_sources=[],
-            source_addons={},
-            python_modules={},
-        )
+            return DependencyItem(
+                filename=filename,
+                platform_name=identity.platform_name,
+                checksum=progress_info.get("checksum"),
+                checksum_algorithm=progress_info.get("checksum_algorithm"),
+                sources=[],
+                unknown_sources=[],
+                source_addons={},
+                python_modules={},
+            )
+        return None
 
     def _prepare_dependency_progress(self) -> Optional[DistributionItem]:
         # Request information about all dependency packages from server
@@ -3243,6 +3470,19 @@ class AYONDistribution:
                 state = UpdateState.UPDATED
                 package_dir = autofix_dir
 
+        # Variant of the package for processes on other machines
+        progress_metadata = {
+            "distro_short": package.distro_short,
+            "arch": package.arch,
+        }
+        content_validator = None
+        if not package.arch:
+            content_validator = functools.partial(
+                self._validate_dependency_package_content,
+                package.filename,
+                progress_metadata,
+            )
+
         return DistributionItem(
             package_dir,
             unzip_dir,
@@ -3256,6 +3496,8 @@ class AYONDistribution:
             item_label=os.path.splitext(package.filename)[0],
             progress_dir=package_dir,
             logger=self.log,
+            progress_metadata=progress_metadata,
+            content_validator=content_validator,
         )
 
     def _get_project_bundle(self) -> Optional[Bundle]:

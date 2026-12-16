@@ -8,6 +8,18 @@ from typing import Any, Literal, Union, Optional
 PlatformName = Literal["windows", "linux", "darwin"]
 
 
+def _get_distro_short(data: dict[str, Any]) -> Optional[str]:
+    """Linux distribution of installer or dependency package.
+
+    Server returns it as 'distroShort' (available since AYON server 1.15.10).
+
+    """
+    distro_short = data.get("distroShort")
+    if distro_short is None:
+        distro_short = data.get("distro_short")
+    return distro_short or None
+
+
 class UrlType(Enum):
     HTTP = "http"
     GIT = "git"
@@ -214,6 +226,8 @@ class DependencyItem:
     unknown_sources: list[dict[str, Any]]
     source_addons: dict[str, str]
     python_modules: dict[str, str]
+    distro_short: Optional[str] = None
+    arch: Optional[str] = None
 
     @classmethod
     def from_dict(cls, package: dict[str, Any]) -> "DependencyItem":
@@ -235,7 +249,9 @@ class DependencyItem:
             # Backwards compatibility
             checksum_algorithm=package.get("checksumAlgorithm", "sha256"),
             source_addons=package["sourceAddons"],
-            python_modules=package["pythonModules"]
+            python_modules=package["pythonModules"],
+            distro_short=_get_distro_short(package),
+            arch=package.get("arch"),
         )
 
 
@@ -252,6 +268,8 @@ class Installer:
     runtime_python_modules: dict[str, str]
     sources: list[SourceInfo]
     unknown_sources: list[dict[str, Any]]
+    distro_short: Optional[str] = None
+    arch: Optional[str] = None
 
     @classmethod
     def from_dict(cls, installer_info: dict[str, Any]) -> "Installer":
@@ -280,6 +298,8 @@ class Installer:
             runtime_python_modules=runtime_python_modules,
             sources=sources,
             unknown_sources=unknown_sources,
+            distro_short=_get_distro_short(installer_info),
+            arch=installer_info.get("arch"),
         )
 
 
@@ -296,7 +316,9 @@ class Bundle:
     name: str
     installer_version: Union[str, None]
     addon_versions: dict[str, str]
-    dependency_packages: dict[PlatformName, Union[str, None]]
+    # Dependency package filenames by platform tag, e.g. 'windows',
+    #   'linux-rocky9', 'darwin-arm64' (see 'ayon_common.platform_tag')
+    dependency_packages: dict[str, Union[str, None]]
     is_production: bool
     is_staging: bool
     is_dev: bool

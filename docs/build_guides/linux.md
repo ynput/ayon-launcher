@@ -86,4 +86,6 @@ Create installer that can be distributed to server and workstations.
 ./tools/make.sh make-installer
 ```
 
-Output installer is in `./build/installer/` directory. You should find `.dmg` and `.json` file. JSON file contains metadata required for server.
+Output installer is in `./build/installer/` directory. You should find `.tar.gz` and `.json` file. JSON file contains metadata required for server.
+
+Installer filename contains the Linux distribution and CPU architecture, e.g. `AYON-1.8.0-linux-rocky9-x86_64.tar.gz`. The top folder in the archive has the same name.

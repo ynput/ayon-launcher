@@ -7,7 +7,7 @@
 ## Requirements
 ---
 > [!IMPORTANT]
-> If you're on M1 or newer mac, you also have to enable Rosetta virtualization on Terminal application. That has to be done before you start the build process or install dependencies. You might have to reinstall dependencies if you've already had installed them.
+> The build has the CPU architecture of the Python used for the build. A native Terminal on M1 or newer mac creates `arm64` build. To create `x86_64` (Intel) build on M1 or newer mac, enable Rosetta virtualization on Terminal application. That has to be done before you create the environment and install dependencies. You might have to recreate the environment if you've already had it.
 
 To build AYON you will need some tools and libraries. We do not provide any of these tools. You have to install them yourself.
 - **Terminal**
@@ -75,6 +75,8 @@ Create installer that can be distributed to server and workstations.
 ```
 
 Output installer is in `./build/installer/` directory. You should find `.dmg` and `.json` file. JSON file contains metadata required for server.
+
+Installer filename contains the CPU architecture, e.g. `AYON-1.8.0-macos-arm64.dmg` or `AYON-1.8.0-macos-x86_64.dmg`.
 
 ## Code Signing and Notarization (for Distribution)
 
