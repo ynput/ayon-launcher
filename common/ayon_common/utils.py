@@ -601,10 +601,17 @@ class ZipFileLongPaths(zipfile.ZipFile):
     the string's terminating NUL character.
     That limit can be exceeded by using an extended-length path that
     starts with the '\\?\' prefix.
+
+    On other platforms the executable bits stored in the archive are kept,
+    'zipfile' does not apply them. Only archives created on Unix are used,
+    Windows stores its own mode values there.
     """
     _is_windows = platform.system().lower() == "windows"
 
     def _extract_member(self, member, tpath, pwd):
+        if not isinstance(member, zipfile.ZipInfo):
+            member = self.getinfo(member)
+
         if self._is_windows:
             tpath = os.path.abspath(tpath)
             if tpath.startswith("\\\\"):
@@ -612,7 +619,17 @@ class ZipFileLongPaths(zipfile.ZipFile):
             else:
                 tpath = "\\\\?\\" + tpath
 
-        return super()._extract_member(member, tpath, pwd)
+        path = super()._extract_member(member, tpath, pwd)
+        # 3 == Unix
+        if (
+            not self._is_windows
+            and member.create_system == 3
+            and not member.is_dir()
+        ):
+            exec_bits = (member.external_attr >> 16) & 0o111
+            if exec_bits:
+                os.chmod(path, os.stat(path).st_mode | exec_bits)
+        return path
 
 
 def get_archive_ext_and_type(
