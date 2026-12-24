@@ -704,8 +704,8 @@ def extract_archive_file(archive_file: str, dst_folder: Optional[str] = None):
 
         try:
             tar_file = tarfile.open(archive_file, tar_type)
-        except tarfile.ReadError as exc:
-            raise ValueError("corrupted archive") from exc
+        except tarfile.ReadError:
+            raise SystemExit("corrupted archive")
 
         try:
             tar_file.extractall(dst_folder)

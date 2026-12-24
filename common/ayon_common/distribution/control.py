@@ -740,9 +740,7 @@ class BaseDistributionItem(ABC):
         self.state: UpdateState = state
         self.download_dirpath: str = download_dirpath
         self.checksum: Optional[str] = checksum
-        self.checksum_algorithm: Optional[str] = (
-            checksum_algorithm or ("sha256" if checksum else None)
-        )
+        self.checksum_algorithm: Optional[str] = checksum_algorithm
         self.factory: DownloadFactory = factory
         self.sources = self._prepare_sources(sources)
         self.downloader_data: dict[str, Any] = downloader_data
@@ -753,8 +751,6 @@ class BaseDistributionItem(ABC):
         self._current_source_progress = None
         self._used_source_progress = None
         self._used_source = None
-        self._source_checksum = None
-        self._source_checksum_algorithm = None
         self._dist_started = False
 
         self._progress_id = uuid.uuid4().hex
@@ -872,17 +868,12 @@ class BaseDistributionItem(ABC):
 
         """
         download_dirpath = self.download_dirpath
-        if self.checksum and not self.checksum_algorithm:
-            self.checksum_algorithm = "sha256"
-        download_data = dict(self.downloader_data)
-        download_data["checksum"] = self.checksum
-        download_data["checksum_algorithm"] = self.checksum_algorithm
 
         try:
             filepath = downloader.download(
                 source_data,
                 download_dirpath,
-                download_data,
+                self.downloader_data,
                 source_progress.transfer_progress,
             )
         except Exception:
@@ -906,11 +897,10 @@ class BaseDistributionItem(ABC):
             else:
                 # Fill checksum automatically based on downloaded file
                 # - still better than nothing
-                self._source_checksum_algorithm = (
-                    self.checksum_algorithm or "sha256"
-                )
-                self._source_checksum = calculate_file_checksum(
-                    filepath, self._source_checksum_algorithm
+                if not self.checksum_algorithm:
+                    self.checksum_algorithm = "sha256"
+                self.checksum = calculate_file_checksum(
+                    filepath, self.checksum_algorithm
                 )
 
         except Exception:
@@ -920,37 +910,9 @@ class BaseDistributionItem(ABC):
                 f"{self.item_label}: {message}",
                 exc_info=True
             )
-            self._cleanup_rejected_file(source_data, downloader)
             return None
         source_progress.set_hash_check_finished()
         return filepath
-
-    def _cleanup_rejected_file(self, source_data, downloader):
-        pass
-
-    def _commit_source_checksum(self):
-        if self.checksum or not self._source_checksum:
-            return
-        self.checksum = self._source_checksum
-        self.checksum_algorithm = self._source_checksum_algorithm
-
-    def _mark_source_updated(self, source_data):
-        self.state = UpdateState.UPDATED
-        self._used_source = source_data
-        self._commit_source_checksum()
-
-    def _cleanup_source_files(self, source_data, downloader):
-        try:
-            downloader.cleanup(
-                source_data,
-                self.download_dirpath,
-                self.downloader_data
-            )
-        except Exception:
-            self.log.warning(
-                f"{self.item_label}: Failed to clean downloaded source",
-                exc_info=True
-            )
 
     def _post_source_process(
         self,
@@ -982,9 +944,14 @@ class BaseDistributionItem(ABC):
 
         """
         if filepath:
-            self._mark_source_updated(source_data)
+            self.state = UpdateState.UPDATED
+            self._used_source = source_data
 
-        self._cleanup_source_files(source_data, downloader)
+        downloader.cleanup(
+            source_data,
+            self.download_dirpath,
+            self.downloader_data
+        )
         yield bool(filepath)
 
     def _process_source(
@@ -1009,8 +976,6 @@ class BaseDistributionItem(ABC):
         """
         self._current_source_progress = source_progress
         source_progress.set_started()
-        self._source_checksum = None
-        self._source_checksum_algorithm = None
 
         self._pre_source_process()
         try:
@@ -1029,10 +994,6 @@ class BaseDistributionItem(ABC):
                 source_progress,
                 downloader
             )
-
-            if not filepath:
-                yield False
-                return
 
             yield from self._post_source_process(
                 filepath, source_data, source_progress, downloader
@@ -1412,19 +1373,6 @@ class InstallerDistributionItem(BaseDistributionItem):
             os.path.dirname(os.path.dirname(sys.executable))
         )
 
-    def _cleanup_rejected_file(self, source_data, downloader):
-        if not self._cleanup_on_fail:
-            return
-        try:
-            downloader.cleanup(
-                source_data, self.download_dirpath, self.downloader_data
-            )
-        except Exception:
-            self.log.warning(
-                f"{self.item_label}: Failed to clean rejected installer",
-                exc_info=True,
-            )
-
     def _find_windows_executable(self, log_output: str):
         """Find executable path in log output.
 
@@ -1673,28 +1621,19 @@ class InstallerDistributionItem(BaseDistributionItem):
                     " failed with unexpected reason."
                 )
 
-        if success:
-            self._mark_source_updated(source_data)
-        else:
-            self.state = UpdateState.UPDATE_FAILED
-            self._used_source = source_data
+        self.state = (
+            UpdateState.UPDATED if success else UpdateState.UPDATE_FAILED
+        )
 
+        self._used_source = source_data
         if success or self._cleanup_on_fail:
-            self._cleanup_source_files(source_data, downloader)
+            downloader.cleanup(
+                source_data,
+                self.download_dirpath,
+                self.downloader_data
+            )
 
         yield True
-
-    def _post_distribute(self):
-        if (
-            self.state != UpdateState.UPDATED
-            and self.state != UpdateState.MISS_SOURCE_FILES
-            and self._installer_path is None
-            and self._installer_error is None
-        ):
-            self._installer_error = (
-                "Unable to download or validate an AYON launcher installer"
-                " from any configured source."
-            )
 
 
 class DistributionItem(BaseDistributionItem):
@@ -1739,18 +1678,16 @@ class DistributionItem(BaseDistributionItem):
     ) -> Generator[Optional[bool], None, None]:
         source_progress.set_unzip_started()
         filename = os.path.basename(self.target_dirpath)
-        unzip_root = os.path.join(self.unzip_temp_dir, filename)
+        unzip_dirpath = os.path.join(self.unzip_temp_dir, filename)
         # NOTE This is a workaround for dependency packages
         # TODO remove when dependency packages are not stored to directory
         #   ending with .zip
-        if filepath == unzip_root:
+        if filepath == unzip_dirpath:
             filedir = os.path.dirname(filepath)
             ext = os.path.splitext(filepath)[-1]
             new_filepath = os.path.join(filedir, f"{uuid.uuid4().hex}{ext}")
             os.rename(filepath, new_filepath)
             filepath = new_filepath
-
-        unzip_dirpath = os.path.join(unzip_root, uuid.uuid4().hex)
 
         # Other users create their temp directories next to it
         _makedirs_shared(os.path.dirname(self.unzip_temp_dir))
@@ -1774,7 +1711,6 @@ class DistributionItem(BaseDistributionItem):
             downloader.unzip(filepath, unzip_dirpath)
         except Exception:
             message = "Couldn't unzip source file"
-            shutil.rmtree(unzip_dirpath, ignore_errors=True)
             source_progress.set_failed(message)
             self.log.warning(
                 f"{self.item_label}: {message}",
@@ -1863,7 +1799,6 @@ class DistributionItem(BaseDistributionItem):
             # Rollback renamed files
             for src_path, renamed_path in renamed_mapping:
                 os.rename(renamed_path, src_path)
-            shutil.rmtree(unzip_dirpath, ignore_errors=True)
             yield False
             return
 
@@ -1911,46 +1846,43 @@ class DistributionItem(BaseDistributionItem):
                     shutil.rmtree(path)
 
             # Rename renamed files back to original
-            restore_failed = False
             for src_path, renamed_path in renamed_mapping:
-                try:
-                    os.rename(renamed_path, src_path)
-                except Exception:
-                    restore_failed = True
-                    self.log.warning(
-                        f"{self.item_label}: Failed to restore target backup",
-                        exc_info=True
-                    )
+                os.rename(renamed_path, src_path)
 
-            if not restore_failed and os.path.exists(tmp_subfolder):
-                try:
-                    shutil.rmtree(tmp_subfolder)
-                except Exception:
-                    self.log.warning(
-                        f"{self.item_label}: Failed to remove "
-                        "empty target backup",
-                        exc_info=True
-                    )
+        # Remove temp subfolder used for renaming
+        if os.path.exists(tmp_subfolder):
+            shutil.rmtree(tmp_subfolder)
 
         if failed:
-            shutil.rmtree(unzip_dirpath, ignore_errors=True)
             yield False
             return
 
-        self._mark_source_updated(source_data)
-        if os.path.exists(tmp_subfolder):
-            try:
-                shutil.rmtree(tmp_subfolder)
-            except Exception:
-                self.log.warning(
-                    f"{self.item_label}: Failed to remove target backup",
-                    exc_info=True
-                )
-
-        shutil.rmtree(unzip_dirpath, ignore_errors=True)
         yield from super()._post_source_process(
             filepath, source_data, source_progress, downloader
         )
+
+    def _post_distribute(self):
+        if (
+            self.state == UpdateState.UPDATED
+            or not self.target_dirpath
+            or not os.path.isdir(self.target_dirpath)
+            # Don't remove work of other process that took over
+            or not self._owns_progress_file()
+        ):
+            return
+
+        self.log.debug(f"Cleaning {self.target_dirpath}")
+        # Remove the progress file last, other processes can take over only
+        #   after that
+        _clean_dist_dir(self.target_dirpath)
+        self._stop_heartbeat()
+        if self._progress_dir:
+            _remove_progress_file(self._progress_dir)
+        # Older launchers expect no directory. Fails if other process
+        #   already created new progress file in it.
+        with suppress(OSError):
+            os.rmdir(self.target_dirpath)
+
 
 class AYONDistribution:
     """Distribution control.

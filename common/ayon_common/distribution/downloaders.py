@@ -144,9 +144,7 @@ class HTTPDownloader(SourceDownloader):
             source_url,
             destination_dir,
             filename,
-            headers=headers,
-            checksum=data.get("checksum"),
-            checksum_algorithm=data.get("checksum_algorithm"),
+            headers=headers
         )
 
         return os.path.join(destination_dir, filename)

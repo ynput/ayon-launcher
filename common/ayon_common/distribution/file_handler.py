@@ -1,14 +1,9 @@
-import hashlib
-import http.client
-import itertools
 import os
 import re
-import shutil
-import stat
-import tempfile
-import urllib.request
-from typing import Optional
 from urllib.parse import urlparse
+import urllib.request
+import itertools
+from typing import Optional
 
 import requests
 
@@ -25,8 +20,6 @@ class RemoteFileHandler:
         filename: Optional[str] = None,
         max_redirect_hops: int = 3,
         headers: Optional[dict[str, str]] = None,
-        checksum: Optional[str] = None,
-        checksum_algorithm: Optional[str] = None,
     ):
         """Download a file from url and place it in root.
 
@@ -57,40 +50,17 @@ class RemoteFileHandler:
         file_id = RemoteFileHandler._get_google_drive_file_id(url)
         if file_id is not None:
             return RemoteFileHandler.download_file_from_google_drive(
-                file_id,
-                root,
-                filename,
-                checksum=checksum,
-                checksum_algorithm=checksum_algorithm,
-            )
+                file_id, root, filename)
 
         # download the file
         print(f"Downloading {url} to {fpath}")
-        destination_dir = os.path.dirname(fpath)
-        os.makedirs(destination_dir, exist_ok=True)
-        RemoteFileHandler._get_destination_mode(fpath)
-        fd, tmp_fpath, staging_dir = (
-            RemoteFileHandler._create_staging_file(destination_dir)
-        )
-        try:
-            with os.fdopen(fd, "w+b") as tmp_file:
-                RemoteFileHandler._urlretrieve(url, tmp_file, headers=headers)
-                RemoteFileHandler._validate_checksum(
-                    tmp_file, checksum, checksum_algorithm
-                )
-            RemoteFileHandler._publish_download(
-                tmp_fpath, fpath, staging_dir
-            )
-        finally:
-            shutil.rmtree(staging_dir, ignore_errors=True)
+        RemoteFileHandler._urlretrieve(url, fpath, headers=headers)
 
     @staticmethod
     def download_file_from_google_drive(
         file_id: str,
         root: str,
         filename: Optional[str] = None,
-        checksum: Optional[str] = None,
-        checksum_algorithm: Optional[str] = None,
     ):
         """Download a Google Drive file from  and place it in root.
         Args:
@@ -112,145 +82,57 @@ class RemoteFileHandler:
         if not os.path.exists(root):
             os.makedirs(root, exist_ok=True)
 
-        destination_dir = os.path.dirname(fpath)
-        os.makedirs(destination_dir, exist_ok=True)
-        RemoteFileHandler._get_destination_mode(fpath)
+        # TODO validate checksum of existing file and download
+        #   only if incomplete.
+        if os.path.isfile(fpath):
+            os.remove(fpath)
+
         session = requests.Session()
-        fd, tmp_fpath, staging_dir = (
-            RemoteFileHandler._create_staging_file(destination_dir)
-        )
-        response = None
-        try:
-            with os.fdopen(fd, "w+b") as tmp_file:
-                response = session.get(
-                    url, params={"id": file_id}, stream=True
-                )
-                RemoteFileHandler._raise_for_http_error(response)
-                token = RemoteFileHandler._get_confirm_token(response)
 
-                if token:
-                    response.close()
-                    params = {"id": file_id, "confirm": token}
-                    response = session.get(url, params=params, stream=True)
-                    RemoteFileHandler._raise_for_http_error(response)
+        response = session.get(url, params={"id": file_id}, stream=True)
+        token = RemoteFileHandler._get_confirm_token(response)
 
-                response_content_generator = response.iter_content(32768)
-                first_chunk = None
-                while not first_chunk:  # filter out keep-alive new chunks
-                    first_chunk = next(response_content_generator)
+        if token:
+            params = {"id": file_id, "confirm": token}
+            response = session.get(url, params=params, stream=True)
 
-                if RemoteFileHandler._quota_exceeded(first_chunk):
-                    msg = (
-                        f"The daily quota of the file {filename} is exceeded "
-                        f"and it can't be downloaded. This is a limitation "
-                        f"of Google Drive and can only be overcome by trying "
-                        f"again later."
-                    )
-                    raise RuntimeError(msg)
+        response_content_generator = response.iter_content(32768)
+        first_chunk = None
+        while not first_chunk:  # filter out keep-alive new chunks
+            first_chunk = next(response_content_generator)
 
-                RemoteFileHandler._save_response_content(
-                    itertools.chain(
-                        (first_chunk, ), response_content_generator
-                    ),
-                    tmp_file,
-                )
-                RemoteFileHandler._validate_checksum(
-                    tmp_file, checksum, checksum_algorithm
-                )
-            RemoteFileHandler._publish_download(
-                tmp_fpath, fpath, staging_dir
+        if RemoteFileHandler._quota_exceeded(first_chunk):
+            msg = (
+                f"The daily quota of the file {filename} is exceeded and "
+                f"it can't be downloaded. This is a limitation of "
+                f"Google Drive and can only be overcome by trying "
+                f"again later."
             )
-        finally:
-            if response is not None:
-                response.close()
-            session.close()
-            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise RuntimeError(msg)
 
-    @staticmethod
-    def _create_staging_file(destination_dir):
-        staging_dir = tempfile.mkdtemp(
-            dir=destination_dir, prefix=".ayon-download-"
+        RemoteFileHandler._save_response_content(
+            itertools.chain(
+                (first_chunk, ), response_content_generator
+            ),
+            fpath
         )
-        try:
-            if os.name != "nt":
-                os.chmod(staging_dir, 0o700)
-            tmp_fpath = os.path.join(staging_dir, "download")
-            open_flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
-            open_flags |= getattr(os, "O_BINARY", 0)
-            fd = os.open(
-                tmp_fpath,
-                open_flags,
-                0o666,
-            )
-        except Exception:
-            shutil.rmtree(staging_dir, ignore_errors=True)
-            raise
-        return fd, tmp_fpath, staging_dir
+        response.close()
 
     @staticmethod
-    def _get_destination_mode(fpath):
-        try:
-            mode = stat.S_IMODE(os.stat(fpath).st_mode) & 0o777
-        except FileNotFoundError:
-            return None
-
-        if not mode & 0o222:
-            raise PermissionError(f"Destination is read-only: {fpath}")
-        return mode
-
-    @staticmethod
-    def _publish_download(tmp_fpath, fpath, staging_dir):
-        destination_mode = RemoteFileHandler._get_destination_mode(fpath)
-        if destination_mode is not None:
-            os.chmod(tmp_fpath, destination_mode)
-
-        if os.name != "nt" and os.replace in os.supports_dir_fd:
-            directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-            staging_fd = os.open(staging_dir, directory_flags)
-            try:
-                destination_fd = os.open(
-                    os.path.dirname(fpath), directory_flags
-                )
-                try:
-                    os.replace(
-                        os.path.basename(tmp_fpath),
-                        os.path.basename(fpath),
-                        src_dir_fd=staging_fd,
-                        dst_dir_fd=destination_fd,
-                    )
-                finally:
-                    os.close(destination_fd)
-            finally:
-                os.close(staging_fd)
-            return
-
-        os.replace(tmp_fpath, fpath)
-
-    @staticmethod
-    def _urlretrieve(url, fileobj, chunk_size=None, headers=None):
+    def _urlretrieve(url, filename, chunk_size=None, headers=None):
         final_headers = {"User-Agent": USER_AGENT}
         if headers:
             final_headers.update(headers)
 
         chunk_size = chunk_size or 8192
-        with urllib.request.urlopen(
-            urllib.request.Request(url, headers=final_headers)
-        ) as response:
-            content_length = response.headers.get("Content-Length")
-            bytes_written = 0
-            for chunk in iter(lambda: response.read(chunk_size), ""):
-                if not chunk:
-                    break
-                fileobj.write(chunk)
-                bytes_written += len(chunk)
-
-            if (
-                content_length is not None
-                and bytes_written < int(content_length)
-            ):
-                raise http.client.IncompleteRead(
-                    b"", int(content_length) - bytes_written
-                )
+        with open(filename, "wb") as fh:
+            with urllib.request.urlopen(
+                urllib.request.Request(url, headers=final_headers)
+            ) as response:
+                for chunk in iter(lambda: response.read(chunk_size), ""):
+                    if not chunk:
+                        break
+                    fh.write(chunk)
 
     @staticmethod
     def _get_redirect_url(url, max_hops, headers=None):
@@ -289,37 +171,10 @@ class RemoteFileHandler:
     def _save_response_content(
         response_gen, destination,
     ):
-        for chunk in response_gen:
-            if chunk:  # filter out keep-alive new chunks
-                destination.write(chunk)
-
-    @staticmethod
-    def _validate_checksum(fileobj, checksum, checksum_algorithm):
-        if not checksum:
-            return
-
-        algorithm = checksum_algorithm or "sha256"
-        try:
-            hash_obj = hashlib.new(algorithm)
-        except ValueError as exc:
-            raise ValueError(
-                f"Unknown checksum algorithm '{algorithm}'"
-            ) from exc
-
-        fileobj.flush()
-        fileobj.seek(0)
-        for chunk in iter(lambda: fileobj.read(32768), b""):
-            hash_obj.update(chunk)
-        if hash_obj.hexdigest() != checksum:
-            raise ValueError(
-                "Downloaded file does not match expected checksum."
-            )
-
-    @staticmethod
-    def _raise_for_http_error(response):
-        status_code = getattr(response, "status_code", None)
-        if status_code is not None and status_code >= 400:
-            response.raise_for_status()
+        with open(destination, "wb") as f:
+            for chunk in response_gen:
+                if chunk:  # filter out keep-alive new chunks
+                    f.write(chunk)
 
     @staticmethod
     def _quota_exceeded(first_chunk):
