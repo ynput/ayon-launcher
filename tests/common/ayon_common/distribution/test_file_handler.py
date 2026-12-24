@@ -3,6 +3,7 @@ import hashlib
 import http.server
 import http.client
 import os
+import stat
 import sys
 import threading
 import urllib.error
@@ -215,6 +216,71 @@ def test_successful_download_replaces_destination(tmp_path, local_http_url):
     )
 
     assert destination.read_bytes() == b"new file"
+
+
+def test_download_stages_in_private_directory(tmp_path, monkeypatch):
+    staging_info = []
+    original_mkdtemp = file_handler.tempfile.mkdtemp
+
+    def record_mkdtemp(*args, **kwargs):
+        staging_dir = original_mkdtemp(*args, **kwargs)
+        staging_info.append(
+            (staging_dir, stat.S_IMODE(os.stat(staging_dir).st_mode))
+        )
+        return staging_dir
+
+    monkeypatch.setattr(file_handler.tempfile, "mkdtemp", record_mkdtemp)
+
+    def write_download(url, fileobj, headers=None):
+        fileobj.write(b"download")
+
+    monkeypatch.setattr(
+        file_handler.RemoteFileHandler,
+        "_get_redirect_url",
+        lambda url, max_hops, headers=None: url,
+    )
+    monkeypatch.setattr(
+        file_handler.RemoteFileHandler, "_urlretrieve", write_download
+    )
+
+    file_handler.RemoteFileHandler.download_url(
+        "https://example.com/file", str(tmp_path), "file.zip"
+    )
+
+    staging_dir, staging_mode = staging_info[0]
+    assert os.path.dirname(staging_dir) == str(tmp_path)
+    if os.name != "nt":
+        assert staging_mode & 0o077 == 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission modes")
+def test_successful_download_preserves_destination_mode(
+    tmp_path, local_http_url
+):
+    destination = tmp_path / "file.zip"
+    destination.write_bytes(b"old file")
+    destination.chmod(0o640)
+
+    file_handler.RemoteFileHandler.download_url(
+        f"{local_http_url}/complete", str(tmp_path), "file.zip"
+    )
+
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o640
+
+
+def test_download_does_not_replace_read_only_destination(
+    tmp_path, local_http_url
+):
+    destination = tmp_path / "file.zip"
+    destination.write_bytes(b"protected file")
+    destination.chmod(stat.S_IREAD)
+
+    with pytest.raises(PermissionError):
+        file_handler.RemoteFileHandler.download_url(
+            f"{local_http_url}/complete", str(tmp_path), "file.zip"
+        )
+
+    assert destination.read_bytes() == b"protected file"
     assert list(tmp_path.iterdir()) == [destination]
 
 

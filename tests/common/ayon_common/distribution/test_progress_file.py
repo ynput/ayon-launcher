@@ -502,6 +502,175 @@ def test_failed_archive_does_not_pin_inferred_checksum(tmp_path):
     )
 
 
+def test_archive_fallback_does_not_publish_files_from_failed_source(
+    tmp_path, monkeypatch
+):
+    target_dir = str(tmp_path / "addons" / "my_addon_1.0.0")
+    item = _make_dist_item(tmp_path, target_dir)
+    first_zip = str(tmp_path / "first.zip")
+    second_zip = str(tmp_path / "second.zip")
+    with zipfile.ZipFile(first_zip, "w") as archive:
+        archive.writestr("my_addon/__init__.py", "VALUE = 1\n")
+        archive.writestr("first_only.txt", "first source\n")
+    with zipfile.ZipFile(second_zip, "w") as archive:
+        archive.writestr("my_addon/__init__.py", "VALUE = 2\n")
+        archive.writestr("second_only.txt", "second source\n")
+
+    item.sources = item._prepare_sources([
+        LocalSourceInfo(
+            type="filesystem",
+            path=MultiPlatformValue(
+                windows=first_zip, linux=first_zip, darwin=first_zip
+            ),
+        ),
+        LocalSourceInfo(
+            type="filesystem",
+            path=MultiPlatformValue(
+                windows=second_zip, linux=second_zip, darwin=second_zip
+            ),
+        ),
+    ])
+
+    unzip_dirs = []
+    original_unzip = _CountingDownloader.unzip
+
+    def record_unzip(cls, filepath, destination_dir):
+        unzip_dirs.append(destination_dir)
+        return original_unzip(filepath, destination_dir)
+
+    monkeypatch.setattr(
+        _CountingDownloader, "unzip", classmethod(record_unzip)
+    )
+    original_rename = os.rename
+    failed_renames = 0
+
+    def fail_first_publish(src, dst):
+        nonlocal failed_renames
+        if (
+            unzip_dirs
+            and os.path.commonpath((unzip_dirs[0], src)) == unzip_dirs[0]
+            and os.path.basename(src) == "first_only.txt"
+            and failed_renames < 5
+        ):
+            failed_renames += 1
+            raise PermissionError("simulated publication failure")
+        return original_rename(src, dst)
+
+    monkeypatch.setattr(control.os, "rename", fail_first_publish)
+
+    _distribute(item)
+
+    assert item.state == UpdateState.UPDATED
+    assert item.sources[0][1].fail_reason == (
+        "Failed to move unzipped content to target directory."
+    )
+    assert os.path.isfile(os.path.join(target_dir, "second_only.txt"))
+    assert not os.path.exists(os.path.join(target_dir, "first_only.txt"))
+    assert len(set(unzip_dirs)) == 2
+
+
+def test_null_checksum_algorithm_uses_sha256_consistently(tmp_path):
+    target_dir = str(tmp_path / "addons" / "my_addon_1.0.0")
+    item = _make_dist_item(tmp_path, target_dir)
+    item.checksum = control.calculate_file_checksum(
+        str(tmp_path / "client.zip"), "sha256"
+    )
+    item.checksum_algorithm = None
+
+    _distribute(item)
+
+    assert item.state == UpdateState.UPDATED
+
+
+def test_backup_cleanup_failure_does_not_fail_published_distribution(
+    tmp_path, monkeypatch
+):
+    target_dir = str(tmp_path / "addons" / "my_addon_1.0.0")
+    item = _make_dist_item(tmp_path, target_dir)
+    os.makedirs(target_dir, exist_ok=True)
+    old_file = os.path.join(target_dir, "old_content.txt")
+    with open(old_file, "w") as stream:
+        stream.write("preserve until backup cleanup succeeds")
+
+    original_rmtree = shutil.rmtree
+    failed_backup_dirs = []
+
+    def fail_backup_cleanup(path, *args, **kwargs):
+        if (
+            os.path.dirname(path) == os.path.dirname(target_dir)
+            and len(os.path.basename(path)) == 32
+        ):
+            failed_backup_dirs.append(path)
+            raise PermissionError("simulated backup cleanup failure")
+        return original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(control.shutil, "rmtree", fail_backup_cleanup)
+
+    _distribute(item)
+
+    assert item.state == UpdateState.UPDATED
+    assert os.path.isfile(os.path.join(target_dir, "my_addon", "__init__.py"))
+    assert len(failed_backup_dirs) == 1
+    backup_file = os.path.join(failed_backup_dirs[0], "old_content.txt")
+    assert os.path.isfile(backup_file)
+
+
+def test_installer_cleanup_failure_does_not_retry_successful_install(
+    tmp_path
+):
+    installed_file = str(tmp_path / "installer.bin")
+    with open(installed_file, "wb") as stream:
+        stream.write(b"installer content")
+    missing_file = str(tmp_path / "missing-installer.bin")
+
+    class _CleanupFailureDownloader(_CountingDownloader):
+        attempts = []
+
+        @classmethod
+        def download(cls, source, destination_dir, data, transfer_progress):
+            filepath = source["path"]["windows"]
+            cls.attempts.append(filepath)
+            if not os.path.isfile(filepath):
+                raise OSError("source unavailable")
+            return filepath
+
+        @classmethod
+        def cleanup(cls, source, destination_dir, data):
+            raise OSError("simulated cleanup failure")
+
+    factory = DownloadFactory()
+    factory.register_format(UrlType.FILESYSTEM, _CleanupFailureDownloader)
+
+    def _source(path):
+        return LocalSourceInfo(
+            type="filesystem",
+            path=MultiPlatformValue(
+                windows=path, linux=path, darwin=path
+            ),
+        )
+
+    _CleanupFailureDownloader.attempts = []
+    item = InstallerDistributionItem(
+        cleanup_on_fail=False,
+        download_dirpath=str(tmp_path / "downloads"),
+        state=UpdateState.OUTDATED,
+        checksum=None,
+        checksum_algorithm=None,
+        factory=factory,
+        sources=[_source(installed_file), _source(missing_file)],
+        downloader_data={},
+        item_label="installer",
+    )
+    installed = []
+    item._install_file = installed.append
+
+    _distribute(item)
+
+    assert item.state == UpdateState.UPDATED
+    assert installed == [installed_file]
+    assert _CleanupFailureDownloader.attempts == [installed_file]
+
+
 def test_corrupt_tar_tries_next_source(tmp_path):
     target_dir = str(tmp_path / "addons" / "my_addon_1.0.0")
     item = _make_dist_item(tmp_path, target_dir)

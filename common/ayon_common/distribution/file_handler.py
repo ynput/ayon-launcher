@@ -1,12 +1,14 @@
+import hashlib
+import http.client
+import itertools
 import os
 import re
+import shutil
+import stat
 import tempfile
-import http.client
-import hashlib
-from urllib.parse import urlparse
 import urllib.request
-import itertools
 from typing import Optional
+from urllib.parse import urlparse
 
 import requests
 
@@ -66,8 +68,9 @@ class RemoteFileHandler:
         print(f"Downloading {url} to {fpath}")
         destination_dir = os.path.dirname(fpath)
         os.makedirs(destination_dir, exist_ok=True)
-        fd, tmp_fpath = tempfile.mkstemp(
-            dir=destination_dir, prefix=".ayon-download-"
+        RemoteFileHandler._get_destination_mode(fpath)
+        fd, tmp_fpath, staging_dir = (
+            RemoteFileHandler._create_staging_file(destination_dir)
         )
         try:
             with os.fdopen(fd, "w+b") as tmp_file:
@@ -75,10 +78,11 @@ class RemoteFileHandler:
                 RemoteFileHandler._validate_checksum(
                     tmp_file, checksum, checksum_algorithm
                 )
-            os.replace(tmp_fpath, fpath)
+            RemoteFileHandler._publish_download(
+                tmp_fpath, fpath, staging_dir
+            )
         finally:
-            if os.path.exists(tmp_fpath):
-                os.remove(tmp_fpath)
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
     @staticmethod
     def download_file_from_google_drive(
@@ -110,9 +114,10 @@ class RemoteFileHandler:
 
         destination_dir = os.path.dirname(fpath)
         os.makedirs(destination_dir, exist_ok=True)
+        RemoteFileHandler._get_destination_mode(fpath)
         session = requests.Session()
-        fd, tmp_fpath = tempfile.mkstemp(
-            dir=destination_dir, prefix=".ayon-download-"
+        fd, tmp_fpath, staging_dir = (
+            RemoteFileHandler._create_staging_file(destination_dir)
         )
         response = None
         try:
@@ -152,13 +157,74 @@ class RemoteFileHandler:
                 RemoteFileHandler._validate_checksum(
                     tmp_file, checksum, checksum_algorithm
                 )
-            os.replace(tmp_fpath, fpath)
+            RemoteFileHandler._publish_download(
+                tmp_fpath, fpath, staging_dir
+            )
         finally:
             if response is not None:
                 response.close()
             session.close()
-            if os.path.exists(tmp_fpath):
-                os.remove(tmp_fpath)
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+    @staticmethod
+    def _create_staging_file(destination_dir):
+        staging_dir = tempfile.mkdtemp(
+            dir=destination_dir, prefix=".ayon-download-"
+        )
+        try:
+            if os.name != "nt":
+                os.chmod(staging_dir, 0o700)
+            tmp_fpath = os.path.join(staging_dir, "download")
+            open_flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
+            open_flags |= getattr(os, "O_BINARY", 0)
+            fd = os.open(
+                tmp_fpath,
+                open_flags,
+                0o666,
+            )
+        except Exception:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+        return fd, tmp_fpath, staging_dir
+
+    @staticmethod
+    def _get_destination_mode(fpath):
+        try:
+            mode = stat.S_IMODE(os.stat(fpath).st_mode) & 0o777
+        except FileNotFoundError:
+            return None
+
+        if not mode & 0o222:
+            raise PermissionError(f"Destination is read-only: {fpath}")
+        return mode
+
+    @staticmethod
+    def _publish_download(tmp_fpath, fpath, staging_dir):
+        destination_mode = RemoteFileHandler._get_destination_mode(fpath)
+        if destination_mode is not None:
+            os.chmod(tmp_fpath, destination_mode)
+
+        if os.name != "nt" and os.replace in os.supports_dir_fd:
+            directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            staging_fd = os.open(staging_dir, directory_flags)
+            try:
+                destination_fd = os.open(
+                    os.path.dirname(fpath), directory_flags
+                )
+                try:
+                    os.replace(
+                        os.path.basename(tmp_fpath),
+                        os.path.basename(fpath),
+                        src_dir_fd=staging_fd,
+                        dst_dir_fd=destination_fd,
+                    )
+                finally:
+                    os.close(destination_fd)
+            finally:
+                os.close(staging_fd)
+            return
+
+        os.replace(tmp_fpath, fpath)
 
     @staticmethod
     def _urlretrieve(url, fileobj, chunk_size=None, headers=None):
