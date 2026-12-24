@@ -1,9 +1,7 @@
 import os
 import re
-import urllib
 from urllib.parse import urlparse
 import urllib.request
-import urllib.error
 import itertools
 from typing import Optional
 
@@ -55,19 +53,8 @@ class RemoteFileHandler:
                 file_id, root, filename)
 
         # download the file
-        try:
-            print(f"Downloading {url} to {fpath}")
-            RemoteFileHandler._urlretrieve(url, fpath, headers=headers)
-        except (urllib.error.URLError, IOError) as exc:
-            if url[:5] != "https":
-                raise exc
-
-            url = url.replace("https:", "http:")
-            print((
-                "Failed download. Trying https -> http instead."
-                f" Downloading {url} to {fpath}"
-            ))
-            RemoteFileHandler._urlretrieve(url, fpath, headers=headers)
+        print(f"Downloading {url} to {fpath}")
+        RemoteFileHandler._urlretrieve(url, fpath, headers=headers)
 
     @staticmethod
     def download_file_from_google_drive(
