@@ -751,6 +751,8 @@ class BaseDistributionItem(ABC):
         self._current_source_progress = None
         self._used_source_progress = None
         self._used_source = None
+        self._source_checksum = None
+        self._source_checksum_algorithm = None
         self._dist_started = False
 
         self._progress_id = uuid.uuid4().hex
@@ -868,12 +870,15 @@ class BaseDistributionItem(ABC):
 
         """
         download_dirpath = self.download_dirpath
+        download_data = dict(self.downloader_data)
+        download_data["checksum"] = self.checksum
+        download_data["checksum_algorithm"] = self.checksum_algorithm
 
         try:
             filepath = downloader.download(
                 source_data,
                 download_dirpath,
-                self.downloader_data,
+                download_data,
                 source_progress.transfer_progress,
             )
         except Exception:
@@ -897,10 +902,11 @@ class BaseDistributionItem(ABC):
             else:
                 # Fill checksum automatically based on downloaded file
                 # - still better than nothing
-                if not self.checksum_algorithm:
-                    self.checksum_algorithm = "sha256"
-                self.checksum = calculate_file_checksum(
-                    filepath, self.checksum_algorithm
+                self._source_checksum_algorithm = (
+                    self.checksum_algorithm or "sha256"
+                )
+                self._source_checksum = calculate_file_checksum(
+                    filepath, self._source_checksum_algorithm
                 )
 
         except Exception:
@@ -910,9 +916,19 @@ class BaseDistributionItem(ABC):
                 f"{self.item_label}: {message}",
                 exc_info=True
             )
+            self._cleanup_rejected_file(source_data, downloader)
             return None
         source_progress.set_hash_check_finished()
         return filepath
+
+    def _cleanup_rejected_file(self, source_data, downloader):
+        pass
+
+    def _commit_source_checksum(self):
+        if self.checksum or not self._source_checksum:
+            return
+        self.checksum = self._source_checksum
+        self.checksum_algorithm = self._source_checksum_algorithm
 
     def _post_source_process(
         self,
@@ -946,6 +962,7 @@ class BaseDistributionItem(ABC):
         if filepath:
             self.state = UpdateState.UPDATED
             self._used_source = source_data
+            self._commit_source_checksum()
 
         downloader.cleanup(
             source_data,
@@ -976,6 +993,8 @@ class BaseDistributionItem(ABC):
         """
         self._current_source_progress = source_progress
         source_progress.set_started()
+        self._source_checksum = None
+        self._source_checksum_algorithm = None
 
         self._pre_source_process()
         try:
@@ -994,6 +1013,10 @@ class BaseDistributionItem(ABC):
                 source_progress,
                 downloader
             )
+
+            if not filepath:
+                yield False
+                return
 
             yield from self._post_source_process(
                 filepath, source_data, source_progress, downloader
@@ -1373,6 +1396,19 @@ class InstallerDistributionItem(BaseDistributionItem):
             os.path.dirname(os.path.dirname(sys.executable))
         )
 
+    def _cleanup_rejected_file(self, source_data, downloader):
+        if not self._cleanup_on_fail:
+            return
+        try:
+            downloader.cleanup(
+                source_data, self.download_dirpath, self.downloader_data
+            )
+        except Exception:
+            self.log.warning(
+                f"{self.item_label}: Failed to clean rejected installer",
+                exc_info=True,
+            )
+
     def _find_windows_executable(self, log_output: str):
         """Find executable path in log output.
 
@@ -1624,6 +1660,8 @@ class InstallerDistributionItem(BaseDistributionItem):
         self.state = (
             UpdateState.UPDATED if success else UpdateState.UPDATE_FAILED
         )
+        if success:
+            self._commit_source_checksum()
 
         self._used_source = source_data
         if success or self._cleanup_on_fail:
@@ -1634,6 +1672,18 @@ class InstallerDistributionItem(BaseDistributionItem):
             )
 
         yield True
+
+    def _post_distribute(self):
+        if (
+            self.state != UpdateState.UPDATED
+            and self.state != UpdateState.MISS_SOURCE_FILES
+            and self._installer_path is None
+            and self._installer_error is None
+        ):
+            self._installer_error = (
+                "Unable to download or validate an AYON launcher installer"
+                " from any configured source."
+            )
 
 
 class DistributionItem(BaseDistributionItem):
@@ -1711,6 +1761,7 @@ class DistributionItem(BaseDistributionItem):
             downloader.unzip(filepath, unzip_dirpath)
         except Exception:
             message = "Couldn't unzip source file"
+            shutil.rmtree(unzip_dirpath, ignore_errors=True)
             source_progress.set_failed(message)
             self.log.warning(
                 f"{self.item_label}: {message}",
@@ -1860,29 +1911,6 @@ class DistributionItem(BaseDistributionItem):
         yield from super()._post_source_process(
             filepath, source_data, source_progress, downloader
         )
-
-    def _post_distribute(self):
-        if (
-            self.state == UpdateState.UPDATED
-            or not self.target_dirpath
-            or not os.path.isdir(self.target_dirpath)
-            # Don't remove work of other process that took over
-            or not self._owns_progress_file()
-        ):
-            return
-
-        self.log.debug(f"Cleaning {self.target_dirpath}")
-        # Remove the progress file last, other processes can take over only
-        #   after that
-        _clean_dist_dir(self.target_dirpath)
-        self._stop_heartbeat()
-        if self._progress_dir:
-            _remove_progress_file(self._progress_dir)
-        # Older launchers expect no directory. Fails if other process
-        #   already created new progress file in it.
-        with suppress(OSError):
-            os.rmdir(self.target_dirpath)
-
 
 class AYONDistribution:
     """Distribution control.

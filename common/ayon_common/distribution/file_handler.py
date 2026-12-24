@@ -1,5 +1,8 @@
 import os
 import re
+import tempfile
+import http.client
+import hashlib
 from urllib.parse import urlparse
 import urllib.request
 import itertools
@@ -20,6 +23,8 @@ class RemoteFileHandler:
         filename: Optional[str] = None,
         max_redirect_hops: int = 3,
         headers: Optional[dict[str, str]] = None,
+        checksum: Optional[str] = None,
+        checksum_algorithm: Optional[str] = None,
     ):
         """Download a file from url and place it in root.
 
@@ -50,17 +55,38 @@ class RemoteFileHandler:
         file_id = RemoteFileHandler._get_google_drive_file_id(url)
         if file_id is not None:
             return RemoteFileHandler.download_file_from_google_drive(
-                file_id, root, filename)
+                file_id,
+                root,
+                filename,
+                checksum=checksum,
+                checksum_algorithm=checksum_algorithm,
+            )
 
         # download the file
         print(f"Downloading {url} to {fpath}")
-        RemoteFileHandler._urlretrieve(url, fpath, headers=headers)
+        destination_dir = os.path.dirname(fpath)
+        os.makedirs(destination_dir, exist_ok=True)
+        fd, tmp_fpath = tempfile.mkstemp(
+            dir=destination_dir, prefix=".ayon-download-"
+        )
+        try:
+            with os.fdopen(fd, "w+b") as tmp_file:
+                RemoteFileHandler._urlretrieve(url, tmp_file, headers=headers)
+                RemoteFileHandler._validate_checksum(
+                    tmp_file, checksum, checksum_algorithm
+                )
+            os.replace(tmp_fpath, fpath)
+        finally:
+            if os.path.exists(tmp_fpath):
+                os.remove(tmp_fpath)
 
     @staticmethod
     def download_file_from_google_drive(
         file_id: str,
         root: str,
         filename: Optional[str] = None,
+        checksum: Optional[str] = None,
+        checksum_algorithm: Optional[str] = None,
     ):
         """Download a Google Drive file from  and place it in root.
         Args:
@@ -82,57 +108,83 @@ class RemoteFileHandler:
         if not os.path.exists(root):
             os.makedirs(root, exist_ok=True)
 
-        # TODO validate checksum of existing file and download
-        #   only if incomplete.
-        if os.path.isfile(fpath):
-            os.remove(fpath)
-
+        destination_dir = os.path.dirname(fpath)
+        os.makedirs(destination_dir, exist_ok=True)
         session = requests.Session()
-
-        response = session.get(url, params={"id": file_id}, stream=True)
-        token = RemoteFileHandler._get_confirm_token(response)
-
-        if token:
-            params = {"id": file_id, "confirm": token}
-            response = session.get(url, params=params, stream=True)
-
-        response_content_generator = response.iter_content(32768)
-        first_chunk = None
-        while not first_chunk:  # filter out keep-alive new chunks
-            first_chunk = next(response_content_generator)
-
-        if RemoteFileHandler._quota_exceeded(first_chunk):
-            msg = (
-                f"The daily quota of the file {filename} is exceeded and "
-                f"it can't be downloaded. This is a limitation of "
-                f"Google Drive and can only be overcome by trying "
-                f"again later."
-            )
-            raise RuntimeError(msg)
-
-        RemoteFileHandler._save_response_content(
-            itertools.chain(
-                (first_chunk, ), response_content_generator
-            ),
-            fpath
+        fd, tmp_fpath = tempfile.mkstemp(
+            dir=destination_dir, prefix=".ayon-download-"
         )
-        response.close()
+        response = None
+        try:
+            with os.fdopen(fd, "w+b") as tmp_file:
+                response = session.get(
+                    url, params={"id": file_id}, stream=True
+                )
+                RemoteFileHandler._raise_for_http_error(response)
+                token = RemoteFileHandler._get_confirm_token(response)
+
+                if token:
+                    response.close()
+                    params = {"id": file_id, "confirm": token}
+                    response = session.get(url, params=params, stream=True)
+                    RemoteFileHandler._raise_for_http_error(response)
+
+                response_content_generator = response.iter_content(32768)
+                first_chunk = None
+                while not first_chunk:  # filter out keep-alive new chunks
+                    first_chunk = next(response_content_generator)
+
+                if RemoteFileHandler._quota_exceeded(first_chunk):
+                    msg = (
+                        f"The daily quota of the file {filename} is exceeded "
+                        f"and it can't be downloaded. This is a limitation "
+                        f"of Google Drive and can only be overcome by trying "
+                        f"again later."
+                    )
+                    raise RuntimeError(msg)
+
+                RemoteFileHandler._save_response_content(
+                    itertools.chain(
+                        (first_chunk, ), response_content_generator
+                    ),
+                    tmp_file,
+                )
+                RemoteFileHandler._validate_checksum(
+                    tmp_file, checksum, checksum_algorithm
+                )
+            os.replace(tmp_fpath, fpath)
+        finally:
+            if response is not None:
+                response.close()
+            session.close()
+            if os.path.exists(tmp_fpath):
+                os.remove(tmp_fpath)
 
     @staticmethod
-    def _urlretrieve(url, filename, chunk_size=None, headers=None):
+    def _urlretrieve(url, fileobj, chunk_size=None, headers=None):
         final_headers = {"User-Agent": USER_AGENT}
         if headers:
             final_headers.update(headers)
 
         chunk_size = chunk_size or 8192
-        with open(filename, "wb") as fh:
-            with urllib.request.urlopen(
-                urllib.request.Request(url, headers=final_headers)
-            ) as response:
-                for chunk in iter(lambda: response.read(chunk_size), ""):
-                    if not chunk:
-                        break
-                    fh.write(chunk)
+        with urllib.request.urlopen(
+            urllib.request.Request(url, headers=final_headers)
+        ) as response:
+            content_length = response.headers.get("Content-Length")
+            bytes_written = 0
+            for chunk in iter(lambda: response.read(chunk_size), ""):
+                if not chunk:
+                    break
+                fileobj.write(chunk)
+                bytes_written += len(chunk)
+
+            if (
+                content_length is not None
+                and bytes_written < int(content_length)
+            ):
+                raise http.client.IncompleteRead(
+                    b"", int(content_length) - bytes_written
+                )
 
     @staticmethod
     def _get_redirect_url(url, max_hops, headers=None):
@@ -171,10 +223,37 @@ class RemoteFileHandler:
     def _save_response_content(
         response_gen, destination,
     ):
-        with open(destination, "wb") as f:
-            for chunk in response_gen:
-                if chunk:  # filter out keep-alive new chunks
-                    f.write(chunk)
+        for chunk in response_gen:
+            if chunk:  # filter out keep-alive new chunks
+                destination.write(chunk)
+
+    @staticmethod
+    def _validate_checksum(fileobj, checksum, checksum_algorithm):
+        if not checksum:
+            return
+
+        algorithm = checksum_algorithm or "sha256"
+        try:
+            hash_obj = hashlib.new(algorithm)
+        except ValueError as exc:
+            raise ValueError(
+                f"Unknown checksum algorithm '{algorithm}'"
+            ) from exc
+
+        fileobj.flush()
+        fileobj.seek(0)
+        for chunk in iter(lambda: fileobj.read(32768), b""):
+            hash_obj.update(chunk)
+        if hash_obj.hexdigest() != checksum:
+            raise ValueError(
+                "Downloaded file does not match expected checksum."
+            )
+
+    @staticmethod
+    def _raise_for_http_error(response):
+        status_code = getattr(response, "status_code", None)
+        if status_code is not None and status_code >= 400:
+            response.raise_for_status()
 
     @staticmethod
     def _quota_exceeded(first_chunk):

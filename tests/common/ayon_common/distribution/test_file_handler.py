@@ -1,6 +1,10 @@
 """Tests for remote file downloads."""
+import hashlib
+import http.server
+import http.client
 import os
 import sys
+import threading
 import urllib.error
 
 import pytest
@@ -13,6 +17,35 @@ ROOT_DIR = os.path.dirname(
 sys.path.insert(0, os.path.join(ROOT_DIR, "common"))
 
 from ayon_common.distribution import file_handler  # noqa: E402
+
+
+@pytest.fixture
+def local_http_url():
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/interrupted":
+                content = b"partial file"
+                content_length = 100
+            else:
+                content = b"new file"
+                content_length = len(content)
+            self.send_response(200)
+            self.send_header("Content-Length", str(content_length))
+            self.end_headers()
+            self.wfile.write(content)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 @pytest.mark.parametrize(
@@ -139,7 +172,7 @@ def test_google_drive_download_uses_dedicated_handler(tmp_path, monkeypatch):
     monkeypatch.setattr(
         file_handler.RemoteFileHandler,
         "download_file_from_google_drive",
-        lambda file_id, root, filename: calls.append(
+        lambda file_id, root, filename, **kwargs: calls.append(
             (file_id, root, filename)
         ),
     )
@@ -156,3 +189,155 @@ def test_google_drive_download_uses_dedicated_handler(tmp_path, monkeypatch):
     )
 
     assert calls == [("file-id", str(tmp_path), "file.zip")]
+
+
+def test_failed_download_preserves_existing_destination(
+    tmp_path, local_http_url
+):
+    destination = tmp_path / "file.zip"
+    destination.write_bytes(b"complete file")
+
+    with pytest.raises(http.client.IncompleteRead):
+        file_handler.RemoteFileHandler.download_url(
+            f"{local_http_url}/interrupted", str(tmp_path), "file.zip"
+        )
+
+    assert destination.read_bytes() == b"complete file"
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_successful_download_replaces_destination(tmp_path, local_http_url):
+    destination = tmp_path / "file.zip"
+    destination.write_bytes(b"old file")
+
+    file_handler.RemoteFileHandler.download_url(
+        f"{local_http_url}/complete", str(tmp_path), "file.zip"
+    )
+
+    assert destination.read_bytes() == b"new file"
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_checksum_mismatch_preserves_existing_destination(
+    tmp_path, local_http_url
+):
+    destination = tmp_path / "file.zip"
+    destination.write_bytes(b"complete file")
+
+    with pytest.raises(ValueError, match="expected checksum"):
+        file_handler.RemoteFileHandler.download_url(
+            f"{local_http_url}/complete",
+            str(tmp_path),
+            "file.zip",
+            checksum=hashlib.sha256(b"different file").hexdigest(),
+        )
+
+    assert destination.read_bytes() == b"complete file"
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_failed_google_drive_download_preserves_existing_destination(
+    tmp_path, monkeypatch
+):
+    destination = tmp_path / "file.zip"
+    destination.write_bytes(b"complete file")
+
+    class _Response:
+        cookies = {}
+        text = ""
+
+        def iter_content(self, chunk_size):
+            yield b"partial file"
+            raise OSError("connection interrupted")
+
+        def close(self):
+            pass
+
+    class _Session:
+        def get(self, url, params, stream):
+            return _Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        file_handler.requests, "Session", lambda: _Session()
+    )
+
+    with pytest.raises(OSError, match="connection interrupted"):
+        file_handler.RemoteFileHandler.download_file_from_google_drive(
+            "file-id", str(tmp_path), "file.zip"
+        )
+
+    assert destination.read_bytes() == b"complete file"
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_google_drive_http_error_preserves_existing_destination(
+    tmp_path, monkeypatch
+):
+    destination = tmp_path / "file.zip"
+    destination.write_bytes(b"complete file")
+
+    class _Response:
+        status_code = 403
+
+        def raise_for_status(self):
+            raise file_handler.requests.HTTPError("forbidden")
+
+        def close(self):
+            pass
+
+    class _Session:
+        def get(self, url, params, stream):
+            return _Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        file_handler.requests, "Session", lambda: _Session()
+    )
+
+    with pytest.raises(file_handler.requests.HTTPError, match="forbidden"):
+        file_handler.RemoteFileHandler.download_file_from_google_drive(
+            "file-id", str(tmp_path), "file.zip"
+        )
+
+    assert destination.read_bytes() == b"complete file"
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_successful_google_drive_download_replaces_destination(
+    tmp_path, monkeypatch
+):
+    destination = tmp_path / "file.zip"
+    destination.write_bytes(b"old file")
+
+    class _Response:
+        cookies = {}
+        text = ""
+
+        def iter_content(self, chunk_size):
+            yield b"new file"
+
+        def close(self):
+            pass
+
+    class _Session:
+        def get(self, url, params, stream):
+            return _Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        file_handler.requests, "Session", lambda: _Session()
+    )
+
+    file_handler.RemoteFileHandler.download_file_from_google_drive(
+        "file-id", str(tmp_path), "file.zip"
+    )
+
+    assert destination.read_bytes() == b"new file"
+    assert list(tmp_path.iterdir()) == [destination]
